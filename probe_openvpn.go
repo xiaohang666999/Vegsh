@@ -623,6 +623,186 @@ func formatProbeBps(bps int64) string {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Reachability pass: every relay is dialled through a throwaway core (the same
+// base + dialer-proxy chain the latency test uses) and asked for Google's
+// connectivity endpoint (generate_204). The bytes really travel through the
+// relay, so an answer is proof that the relay can reach the open internet and a
+// timeout is proof it cannot right now — which is what the picker's red rows
+// and the auto-selection skip are built on.
+//
+// It is deliberately NOT a green light: reaching Google needs no OpenVPN
+// handshake on the relay side, so this pass only ever marks relays unreachable.
+// 延迟测试 (the handshake + download sweep) remains the test that proves a
+// relay can carry traffic.
+// ---------------------------------------------------------------------------
+
+const (
+	// probeReachURL is the connectivity check the reachability pass asks for.
+	// Plain HTTP on purpose, like the handshake probe: a 204 with no body is
+	// the cheapest possible proof that bytes came back through the relay.
+	probeReachURL = "http://www.gstatic.com/generate_204"
+	// probeReachAttempt bounds one request. A relay that has to be dialled
+	// through a carrier tunnel spends its first request on the cold start, so
+	// the pass retries once inside the same budget.
+	probeReachAttempt = 6 * time.Second
+	// probeReachPerNode bounds one relay end to end (core start included).
+	probeReachPerNode = 16 * time.Second
+	// probeReachMixedPort / probeReachAPIPort are the reachability pass's own
+	// port range, well clear of the handshake sweep's (47890+slot / 49090+slot):
+	// the two passes use the same probe goroutine but must never share a
+	// listening port if a queued test starts while a stop is still unwinding.
+	probeReachMixedPort = defaultProbeMixedPort + 30
+	probeReachAPIPort   = defaultProbeAPIPort + 30
+	// probeReachConcurrency is how many isolated cores the pass runs at once.
+	// Eight, not the handshake sweep's ten: every slot here is a whole extra
+	// mihomo process, and this pass runs right after a refresh while the user
+	// is still looking at the list. 16s per relay over 8 slots keeps a
+	// hundred-relay pool under three and a half minutes.
+	probeReachConcurrency = 8
+	// probeReachBudget caps a whole pass, so a stuck core cannot keep the
+	// picker in 检查中 forever. It is generous on purpose: the pass is
+	// cancelled with the window, and a pool this size finishes well inside it.
+	probeReachBudget = 5 * time.Minute
+)
+
+// runReachPass dials probeReachURL through every node's relay and returns the
+// ids that did not get an answer. nodes must already be ordered best-first; the
+// pass stops pulling work once ctx is cancelled, so a refresh that is
+// superseded by the next one does not keep starting cores.
+func runReachPass(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) map[string]bool {
+	cfg, cleanup := normalizeProbeConfig(cfg)
+	defer cleanup()
+	dead := map[string]bool{}
+	if len(nodes) == 0 || cfg.Render == nil || cfg.CoreBin == "" {
+		return dead
+	}
+	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
+		cfg.Log("[reach] 创建隔离 WorkDir 失败: " + err.Error())
+		return dead
+	}
+	conc := probeReachConcurrency
+	if conc > len(nodes) {
+		conc = len(nodes)
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	done := new(atomic.Int64)
+	jobs := make(chan int)
+	if cfg.Progress != nil {
+		cfg.Progress(0, len(nodes), "")
+	}
+	for slot := 0; slot < conc; slot++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			for idx := range jobs {
+				ok := reachOneNode(ctx, cfg, nodes[idx], idx, slot)
+				// An unfinished node is only evidence when the pass itself was
+				// not cut short: a cancelled pass (window closing) must not
+				// paint the relays it never reached red.
+				if !ok && ctx.Err() == nil {
+					mu.Lock()
+					dead[nodes[idx].ID] = true
+					mu.Unlock()
+				}
+				n := done.Add(1)
+				if cfg.Progress != nil {
+					cfg.Progress(int(n), len(nodes), nodes[idx].ID)
+				}
+			}
+		}(slot)
+	}
+feed:
+	for i := range nodes {
+		select {
+		case <-ctx.Done():
+			break feed
+		case jobs <- i:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	cfg.Log(fmt.Sprintf("[reach] 连通性检查完成：%d 个节点中 %d 个无法访问 Google", done.Load(), len(dead)))
+	return dead
+}
+
+// reachOneNode starts an isolated core for one relay and asks it for
+// generate_204. It mirrors runOneProbe's isolation contract: own sub-directory,
+// own ports per slot, never tied to the live session, always stopped here.
+func reachOneNode(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot int) bool {
+	nodeCtx, cancel := context.WithTimeout(ctx, probeReachPerNode)
+	defer cancel()
+	subdir := filepath.Join(cfg.WorkDir, fmt.Sprintf("reach-%d-%d", slot, idx))
+	mixedPort := cfg.MixedPort + slot
+	apiPort := cfg.APIPort + slot
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		return false
+	}
+	defer func() { _ = os.RemoveAll(subdir) }()
+	yamlBytes, err := cfg.Render(node.ID)
+	if err != nil {
+		return false
+	}
+	yamlBytes = rewriteProbePorts(yamlBytes, mixedPort, apiPort)
+	c, err := core.New(core.Config{
+		BinaryPath: cfg.CoreBin,
+		WorkDir:    subdir,
+		MixedPort:  mixedPort,
+		APIPort:    apiPort,
+	})
+	if err != nil {
+		return false
+	}
+	defer func() { _ = c.Stop() }()
+	if err := c.WriteConfig(yamlBytes); err != nil {
+		return false
+	}
+	if err := c.Start(); err != nil {
+		return false
+	}
+	if err := c.WaitReady(nodeCtx); err != nil {
+		return false
+	}
+	return reachThroughProxy(nodeCtx, mixedPort)
+}
+
+// reachThroughProxy is the request the pass is built on: get a 2xx/3xx from
+// Google's generate_204 through the relay, retrying once because the relay's
+// own handshake usually eats the first attempt.
+func reachThroughProxy(ctx context.Context, mixedPort int) bool {
+	proxyURL, err := url.Parse("http://127.0.0.1:" + strconv.Itoa(mixedPort))
+	if err != nil {
+		return false
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		client := &http.Client{
+			Timeout: probeReachAttempt,
+			Transport: &http.Transport{
+				Proxy:             http.ProxyURL(proxyURL),
+				DisableKeepAlives: true,
+			},
+		}
+		resp, err := client.Get(probeReachURL)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+				return true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return false
+}
+
 // probeDownload measures the relay's real downlink over a TIME window instead of
 // a fixed byte count. A 48 KiB sample finishes in ~40 ms on a 1 MB/s relay, so
 // the number was the TCP slow-start burst, not the sustained rate — the list

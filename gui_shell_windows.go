@@ -319,12 +319,18 @@ func (u *natUI) paintPageHead(c *walk.Canvas) {
 
 // paintAppearancePills is the theme/language pair in Home's top-right corner.
 func (u *natUI) paintAppearancePills(c *walk.Canvas, y float64) {
+	// The pill names the current choice; 跟随系统 also shows what the system
+	// currently resolves to, so a user on the default can tell at a glance
+	// which palette they are looking at.
 	themeIcon, themeLabel := "sun", tr("浅色")
 	switch {
 	case u.m.set.Theme == themeDark:
 		themeIcon, themeLabel = "moon", tr("深色")
 	case u.m.set.Theme == themeAuto:
 		themeIcon, themeLabel = "monitor", tr("跟随系统")
+		if systemDark() {
+			themeIcon = "moon"
+		}
 	}
 	lw := 68.0
 	if u.m.set.Lang == langEN {

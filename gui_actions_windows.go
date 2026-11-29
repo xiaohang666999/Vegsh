@@ -163,18 +163,33 @@ func (u *natUI) gotoPage(page string) {
 	u.invalidate()
 }
 
+// cycleTheme walks 跟随系统 → 浅色 → 深色 → 跟随系统. System comes first
+// because it is the shipped default: one click from a fresh install reaches an
+// explicit light/dark choice instead of taking two.
 func (u *natUI) cycleTheme() {
-	next := themeDark
+	next := themeLight
 	switch u.m.set.Theme {
+	case themeAuto:
+		next = themeLight
 	case themeLight:
 		next = themeDark
-	case themeDark:
-		next = themeAuto
 	default:
-		next = themeLight
+		next = themeAuto
 	}
 	u.mutateSettings(func(s *clientSettings) { s.Theme = next })
 	u.applyTheme()
+	u.addLog(tr("外观已切换为")+": "+tr(themeLabelFor(next)), false)
+}
+
+// themeLabelFor is the pill text for a theme value.
+func themeLabelFor(theme string) string {
+	switch theme {
+	case themeDark:
+		return "深色"
+	case themeAuto:
+		return "跟随系统"
+	}
+	return "浅色"
 }
 
 // ---------------------------------------------------------------------------

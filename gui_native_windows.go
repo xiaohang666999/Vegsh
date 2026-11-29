@@ -100,11 +100,49 @@ type natModel struct {
 	probeResults    map[string]probeResult
 	vpnProbeCurrent string
 	vpnProbeNote    string // scope: 全部 / 指定国家 / 指定节点
+	// vpnProbeQueued records a 延迟测试 pressed while the reachability pass was
+	// still running: it starts the moment that pass finishes.
+	vpnProbeQueued bool
+	// vpnReachBusy is true while the reachability pass runs, so a second
+	// refresh cannot start a second one over the same relays.
+	vpnReachBusy bool
+	// vpnReachNote is the picker header's progress line for that pass.
+	vpnReachNote string
+	// vpnReachTotal / vpnReachDone drive that progress line.
+	vpnReachTotal int
+	vpnReachDone  int
+	// vpnReconnectAfterReach is set by a forced refresh while an OpenVPN exit
+	// is live: the reconnect fires once the reachability pass has painted the
+	// dead relays, so the new session is ranked with them already skipped.
+	vpnReconnectAfterReach bool
+	// vpnUnreachable is what this client measured about the relays' reach to
+	// Google, keyed by node id. VPN Gate's own Ping column says nothing about
+	// whether the relay can reach the open internet, so a refresh TCP-probes
+	// www.gstatic.com from here and every relay that did not answer is shown
+	// red and pushed behind the answering ones (see vpnGateReachOrder). A
+	// relay that answered is never "green": only the OpenVPN handshake test
+	// proves it can carry traffic.
+	vpnUnreachable map[string]bool
 
 	endpoints []cachedEndpoint
 	pin       string
 	scanFresh bool
-	scanAt    time.Time
+	// scanStopped marks a sweep the user stopped with 延迟测试: the rows on
+	// screen are the ones verified before the stop, not a complete scan.
+	scanStopped bool
+	scanAt      time.Time
+	// scanPickAt is when the user last picked a node during a running sweep.
+	// A pick that landed mid-scan is an explicit, fresh choice; the finished
+	// sweep must not silently replace it with the node it ranked first.
+	// warpAutoReconnectAfterScan only re-selects when the pick predates the
+	// sweep it is finishing.
+	scanPickAt time.Time
+	// scanStartedAt is when the running sweep began, so "picked during this
+	// scan" is decided against the sweep's own start and not wall-clock luck.
+	scanStartedAt time.Time
+	// lastScanResetAt is the scan timestamp the table last reset its scroll
+	// for, so one finished sweep scrolls to the top exactly once.
+	lastScanResetAt time.Time
 	// subTestAt is when the last subscription latency test finished; the mode
 	// page footer shows it as 上次测试 in subscription mode.
 	subTestAt time.Time
@@ -188,6 +226,10 @@ type natModel struct {
 	// subTesting marks nodes whose latency test is in flight, so the list can
 	// animate 未检测 → 测试中(spinner) → 延迟. Nil when no test is running.
 	subTesting map[string]bool
+	// subStopped is true when the last subscription test was cut short by the
+	// user: the nodes still marked 测试中 keep a 已停止 hint instead of looking
+	// like a measurement that never came back.
+	subStopped bool
 	// subMgrScroll is the subscription-manager popup's list offset, in rows.
 	subMgrScroll   int
 	logTab         string
@@ -290,20 +332,30 @@ type natUI struct {
 	// rescanBusy keeps a burst of clicks on the refresh button (or a click
 	// landing while the frame is redrawn) from starting several 1-2 minute
 	// scans at once. Each one re-registers, rewrites the endpoint cache and
-	// logs "重新扫描 WARP 端点" — four identical lines in one second were
+	// logs "重新扫描 WARP 节点" — four identical lines in one second were
 	// four concurrent scans, not one.
 	rescanBusy atomic.Bool
+
+	// scanCancel stops the running WARP endpoint sweep. Set on the GUI thread
+	// when a sweep starts and cleared when it returns, so the 延迟测试 button
+	// can turn into 停止测试 for the whole run.
+	scanCancel context.CancelFunc
 
 	// subDelayBusy keeps only one subscription latency test in flight; each
 	// one starts its own temporary mihomo core.
 	subDelayBusy atomic.Bool
+	// subDelayCancel stops the running subscription latency test the same way
+	// scanCancel stops a sweep: the same button cancels whichever test is in
+	// flight. Written on the GUI thread only.
+	subDelayCancel context.CancelFunc
 	// subRefreshBusy keeps only one subscription re-fetch in flight: the
 	// refresh button re-downloads every remembered URL.
 	subRefreshBusy atomic.Bool
-	// probeCarrier is the WARP base the OpenVPN probe dials through, prepared
-	// once per run and cleared when it ends. Written before the probe workers
-	// start, read by them, never touched by the painter.
-	probeCarrier *probeCarrier
+	// probeBase is the WARP base an OpenVPN probe dials through, prepared once
+	// per run and cleared when it ends. Written by the probe goroutine before it
+	// starts its workers and read by its own render callback only; the painter
+	// never touches it.
+	probeBase *probeCarrier
 
 	// ni is the tray icon. Closing the window hides it there instead of
 	// quitting, so the tunnel keeps running; the close is only allowed once
@@ -527,6 +579,8 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	go u.shareLoop()
 	go u.spinLoop()
 	go u.guardLogLoop()
+	// 跟随系统 is a live preference, not a launch-time snapshot.
+	go u.themeWatchLoop()
 	go u.probeCore()         // stats the core, asks it which protocols it can parse
 	u.reloadEndpoints(false) // fast cache read on the (main) GUI goroutine
 	// Pool refresh and latency tests are MANUAL ONLY now. Startup only reads an
@@ -1295,13 +1349,21 @@ func (u *natUI) reloadEndpoints(force bool) {
 			u.addLog(tr("已有扫描在进行中，忽略重复点击"), false)
 			return
 		}
+		// The sweep gets its own context so 延迟测试 can stop it at any moment
+		// (the button turns into 停止测试 while it runs). A child of u.ctx keeps
+		// the window's own shutdown working.
+		scanCtx, cancel := context.WithCancel(u.ctx)
+		u.scanCancel = cancel
+		u.m.scanStartedAt = time.Now()
 		u.m.endpoints = nil
 		u.m.scanFresh = false
+		u.m.scanStopped = false
 		u.invalidate()
 		go func() {
 			defer func() {
 				u.sync(func() {
 					u.rescanBusy.Store(false)
+					u.scanCancel = nil
 					u.invalidate()
 				})
 			}()
@@ -1326,7 +1388,7 @@ func (u *natUI) reloadEndpoints(force bool) {
 				// a scan of "wwarp" as a wire protocol.
 				opts.outerProto = outer
 				opts.innerProto = inner
-				if err := ensureAccount(u.ctx, opts); err != nil {
+				if err := ensureAccount(scanCtx, opts); err != nil {
 					u.sync(func() {
 						u.addLog("账号加载失败: "+err.Error(), true)
 						u.invalidate()
@@ -1334,7 +1396,7 @@ func (u *natUI) reloadEndpoints(force bool) {
 					return
 				}
 				u.sync(func() { u.addLog("[WARP-in-WARP] 选择外层端点…", false) })
-				endpoint, err := pickOuterEndpoint(u.ctx, opts)
+				endpoint, err := pickOuterEndpoint(scanCtx, opts)
 				if err != nil {
 					u.sync(func() {
 						u.addLog("外层端点获取失败: "+err.Error(), true)
@@ -1348,25 +1410,82 @@ func (u *natUI) reloadEndpoints(force bool) {
 					u.addLog(fmt.Sprintf("[WARP-in-WARP] 外层端点 %s，扫描内层端点…", endpoint), false)
 				})
 			}
-			u.sync(func() { u.addLog("重新扫描 WARP 端点（可能需要 1-2 分钟）…", false) })
-			_, _, err := runCachedScan(u.ctx, opts)
+			u.sync(func() { u.addLog(tr("重新扫描 WARP 节点（可能需要 1-2 分钟）…"), false) })
+			_, _, err := runCachedScan(scanCtx, opts)
+			stopped := scanCtx.Err() != nil
 			u.sync(func() {
-				if err != nil {
+				switch {
+				case stopped:
+					// Everything verified before the stop is real and stays on
+					// screen; the cache is told it holds a fragment so the next
+					// connect does not mistake a handful of rows for a full scan.
+					u.m.scanStopped = true
+					u.persistStoppedEndpoints(proto)
+					u.addLog(trf("延迟测试已停止：保留已检测到的 %d 个节点", len(u.m.endpoints)), false)
+				case err != nil:
 					u.addLog("扫描失败: "+err.Error(), true)
-				} else {
+				default:
 					u.addLog("扫描完成", false)
 				}
-				u.applyEndpoints(proto)
+				if !stopped {
+					u.applyEndpoints(proto)
+				}
 				u.invalidate()
-				// 端点全部加载完毕：已连接的 WARP 会话直接落到新扫出来的
-				// 节点上。自动选择没有固定目标，重新连接一下即可（连接管
-				// 线在新缓存里取最优端点）；手动选择则连过去对应的端点。
-				u.warpAutoReconnectAfterScan(err)
+				if !stopped {
+					// 端点全部加载完毕：已连接的 WARP 会话直接落到新扫出来的
+					// 节点上。自动选择没有固定目标，重新连接一下即可（连接管
+					// 线在新缓存里取最优端点）；手动选择则连过去对应的端点。
+					// 用户在扫描期间自己选过节点，就以那次选择为准（见
+					// warpAutoReconnectAfterScan）。
+					u.warpAutoReconnectAfterScan(err)
+				}
 			})
 		}()
 		return
 	}
 	u.applyEndpoints(proto)
+}
+
+// scanPickLocked reports whether the node rows must ignore a click right now.
+// A subscription latency test doesn't touch the WARP pool, so only a WARP
+// sweep locks the rows: that is what lets the user pick a node while the test
+// they just started is still running (the pick is honoured afterwards, see
+// warpAutoReconnectAfterScan).
+func (u *natUI) scanPickLocked() bool { return u.rescanBusy.Load() }
+
+// noteScanPick stamps the moment the user last chose a node, so the reconnect
+// that follows a sweep can tell "chosen by me just now" from "chosen before
+// the test started".
+func (u *natUI) noteScanPick() { u.m.scanPickAt = time.Now() }
+
+// stopEndpointScan cancels the running WARP sweep. The verified rows found so
+// far are kept on screen (and persisted as a fragment) so a stop does not throw
+// away the work already done.
+func (u *natUI) stopEndpointScan() {
+	if cancel := u.scanCancel; cancel != nil {
+		cancel()
+	}
+	u.m.scanStopped = true
+	u.invalidate()
+}
+
+// persistStoppedEndpoints writes the rows a stopped sweep verified. They are
+// stored under a fragment marker, so readers keep showing them while the next
+// connect still re-opens the full sweep instead of trusting the fragment.
+func (u *natUI) persistStoppedEndpoints(proto string) {
+	if len(u.m.endpoints) == 0 {
+		return
+	}
+	// The key and the recorded Proto both come from the same helper the scan
+	// path uses, so a stopped sweep is stored exactly where a finished one is.
+	opts := defaultConnectOptions(proto, false, true)
+	cs := cachedScan{
+		Proto:   scanKeyFor(opts),
+		IPv6:    scanFamilyV6(),
+		At:      time.Now(),
+		Results: append([]cachedEndpoint(nil), u.m.endpoints...),
+	}
+	_ = storeCancelledScanCache(scanCacheKey(cs.Proto, cs.IPv6), cs)
 }
 
 // refreshVPNGatePool reloads the VPN Gate country list for the OpenVPN region
@@ -1424,16 +1543,23 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 			case len(fresh) > 0:
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
-				// A refresh is a pure list fetch: rows stay 未检测 until the
-				// user presses 延迟测试. No TCP probe runs here.
+				// A refresh fetches the list and then proves reachability;
+				// the latency/speed columns still stay 未检测 until the user
+				// presses 延迟测试, because only that pass carries traffic.
 				u.m.vpnMeasured = false
-				u.m.vpnPoolNote = ""
+				// The list is in: prove which relays can reach Google at
+				// all. This is what paints the dead ones red and keeps auto
+				// selection off them, and it runs through each relay's own
+				// tunnel so it measures the path a session would take.
 				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
+				u.startVPNReachPass(fresh)
 				// 手动刷新成功后自动重新连接：OpenVPN 出口开着时，新的节点
 				// 池落在了最优的位置，让会话直接吃下新列表。
+				// The reconnect waits for the reachability pass, so the
+				// session is ranked with the red rows already known.
 				if forced && u.openvpnExitActive() && !u.m.working && !u.m.connecting {
-					u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
+					u.m.vpnReconnectAfterReach = true
 				}
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
@@ -1454,6 +1580,182 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 				}
 			}
 			u.invalidate()
+		})
+	}()
+}
+
+// endReachPass clears the reachability pass' busy state and starts a 延迟测试
+// the user queued while it ran. Without this, a pass that bails out early (no
+// carrier, window closing) would leave the queue armed and the test would never
+// start.
+func (u *natUI) endReachPass() {
+	u.m.vpnReachBusy = false
+	u.m.vpnReachNote = ""
+	if u.m.vpnProbeQueued && !u.m.vpnProbeBusy {
+		u.m.vpnProbeQueued = false
+		u.m.vpnProbeDone = 0
+		u.runVPNProbe()
+	}
+	u.invalidate()
+}
+
+// startVPNReachPass probes every relay's reach to Google (generate_204 through
+// the relay's own tunnel) and records the ones that did not answer. The picker
+// paints those red and auto selection skips them.
+//
+// It runs off the GUI thread; every model write is marshalled back. A second
+// refresh while this one runs is ignored rather than queued: the newer list
+// starts its own pass.
+func (u *natUI) startVPNReachPass(nodes []vpnGateNode) {
+	if len(nodes) == 0 || u.m.vpnReachBusy {
+		return
+	}
+	u.m.vpnReachBusy = true
+	u.m.vpnReachTotal = len(nodes)
+	u.m.vpnReachDone = 0
+	u.m.vpnReachNote = tr("正在检查节点连通性…")
+	u.m.vpnUnreachable = map[string]bool{}
+	u.invalidate()
+
+	// Snapshot the work on the GUI thread; workers must not touch the model.
+	pnodes := make([]ProbeNode, 0, len(nodes))
+	for _, n := range nodes {
+		pnodes = append(pnodes, ProbeNode{
+			ID:     n.id(),
+			Region: strings.ToUpper(n.CountryShort),
+			Server: n.IP,
+			Port:   n.Port,
+			Proto:  n.Proto,
+		})
+	}
+	// Subscription mode dials through the front node (the renderer handles
+	// that), so no WARP carrier is needed or started there.
+	if u.m.set.ConnMode == "subscription" {
+		u.startSubReachPass(pnodes)
+		return
+	}
+	go func() {
+		// The pass dials through the same carrier a session uses: without one
+		// the reach numbers would describe a route no session takes. Resolving
+		// it here (not on the GUI thread) keeps the window responsive — account
+		// registration alone can take seconds.
+		carrier, cerr := u.prepareProbeCarrier()
+		// Bail out before starting a core: the window can close while the
+		// pass is still queued behind a refresh.
+		if u.ctx.Err() != nil {
+			u.sync(func() {
+				u.m.vpnReachBusy = false
+				u.m.vpnReachNote = ""
+				u.invalidate()
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(u.ctx, probeReachBudget)
+		defer cancel()
+		cfg := DefaultProbeConfig()
+		cfg.MixedPort = probeReachMixedPort
+		cfg.APIPort = probeReachAPIPort
+		cfg.Concurrency = probeReachConcurrency
+		cfg.SkipReachCheck = true
+		cfg.Render = u.probeRenderConfig
+		// The renderer reads the base off the UI; publish it for the pass and
+		// take it back when the pass is done.
+		u.probeBase = carrier
+		defer func() { u.probeBase = nil }()
+		cfg.Log = func(s string) {
+			u.sync(func() { u.addLog(s, false) })
+		}
+		cfg.Progress = func(done, total int, current string) {
+			u.sync(func() {
+				u.m.vpnReachDone = done
+				u.m.vpnReachTotal = total
+				u.invalidate()
+			})
+		}
+		if carrier == nil {
+			// No WARP base to probe through: every relay would be measured
+			// from a route the session never takes, so say so and skip
+			// instead of painting the whole list red.
+			u.sync(func() {
+				if cerr != nil {
+					u.addLog(tr("未能建立测速底座，跳过连通性检查：")+cerr.Error(), false)
+				}
+				u.endReachPass()
+			})
+			return
+		}
+		dead := runReachPass(ctx, cfg, pnodes)
+		u.sync(func() {
+			u.m.vpnUnreachable = dead
+			u.m.vpnReachDone = len(pnodes)
+			u.endReachPass()
+			if len(dead) > 0 {
+				u.addLog(trf("节点连通性检查：%d 个节点无法访问 Google（已标红，自动选择跳过）", len(dead)), false)
+			} else if len(pnodes) > 0 {
+				u.addLog(trf("节点连通性检查：%d 个节点均可访问 Google", len(pnodes)), false)
+			}
+			u.invalidate()
+		})
+		// A forced refresh asked for a reconnect once the ranking was honest.
+		u.sync(func() {
+			if !u.m.vpnReconnectAfterReach {
+				return
+			}
+			u.m.vpnReconnectAfterReach = false
+			if u.openvpnExitActive() && !u.m.working && !u.m.connecting {
+				u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
+			}
+		})
+	}()
+}
+
+// startSubReachPass is the subscription-mode reachability pass: the relays are
+// dialled through the imported front node the session itself uses (the probe
+// renderer builds that chain), so the answer describes the real path.
+func (u *natUI) startSubReachPass(pnodes []ProbeNode) {
+	go func() {
+		// Bail out before starting a core: the window can close while the
+		// pass is still queued behind a refresh.
+		if u.ctx.Err() != nil {
+			u.sync(u.endReachPass)
+			return
+		}
+		ctx, cancel := context.WithTimeout(u.ctx, probeReachBudget)
+		defer cancel()
+		cfg := DefaultProbeConfig()
+		cfg.MixedPort = probeReachMixedPort
+		cfg.APIPort = probeReachAPIPort
+		cfg.Concurrency = probeReachConcurrency
+		cfg.SkipReachCheck = true
+		cfg.Render = u.probeRenderConfig
+		cfg.Log = func(s string) {
+			u.sync(func() { u.addLog(s, false) })
+		}
+		cfg.Progress = func(done, total int, current string) {
+			u.sync(func() {
+				u.m.vpnReachDone = done
+				u.m.vpnReachTotal = total
+				u.invalidate()
+			})
+		}
+		dead := runReachPass(ctx, cfg, pnodes)
+		u.sync(func() {
+			u.m.vpnUnreachable = dead
+			u.m.vpnReachDone = len(pnodes)
+			u.endReachPass()
+			if len(dead) > 0 {
+				u.addLog(trf("节点连通性检查：%d 个节点无法访问 Google（已标红，自动选择跳过）", len(dead)), false)
+			}
+			u.invalidate()
+		})
+		u.sync(func() {
+			if !u.m.vpnReconnectAfterReach {
+				return
+			}
+			u.m.vpnReconnectAfterReach = false
+			if u.openvpnExitActive() && !u.m.working && !u.m.connecting {
+				u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
+			}
 		})
 	}()
 }
@@ -1677,8 +1979,8 @@ func (u *natUI) fetchVPNGatePoolViaWARP(onNode func(vpnGateNode)) ([]vpnGateNode
 			}
 		}
 		u.sync(func() {
-			u.m.vpnPoolNote = tr("正在扫描 WARP 端点（约 1-2 分钟）…")
-			u.addLog(tr("正在扫描 WARP 端点（约 1-2 分钟）…"), false)
+			u.m.vpnPoolNote = tr("正在扫描 WARP 节点（约 1-2 分钟）…")
+			u.addLog(tr("正在扫描 WARP 节点（约 1-2 分钟）…"), false)
 			u.invalidate()
 		})
 		fresh, _, err := runCachedScan(u.ctx, opts)
@@ -1705,8 +2007,8 @@ func (u *natUI) fetchVPNGatePoolViaWARP(onNode func(vpnGateNode)) ([]vpnGateNode
 	// fetch the list again instead of reporting failure forever.
 	if len(results) > 0 {
 		u.sync(func() {
-			u.m.vpnPoolNote = tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…")
-			u.addLog(tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…"), false)
+			u.m.vpnPoolNote = tr("缓存节点无法转发，重新扫描 WARP 节点（约 1-2 分钟）…")
+			u.addLog(tr("缓存节点无法转发，重新扫描 WARP 节点（约 1-2 分钟）…"), false)
 			u.invalidate()
 		})
 		scanOpts := opts
@@ -2182,7 +2484,14 @@ func (u *natUI) action(id string) {
 		// the actual picking happens on the node page, which owns the grid.
 		u.gotoPage(pageNodes)
 	case id == "subdelay":
-		u.testSubscriptionDelays()
+		// Same start/stop contract as the WARP sweep: the button that starts
+		// the latency pass is the one that ends it.
+		if u.subDelayBusy.Load() {
+			u.addLog(tr("正在停止延迟测试…"), false)
+			u.stopSubscriptionDelayTest()
+		} else {
+			u.testSubscriptionDelays()
+		}
 	case id == "subauto":
 		if u.endpointTestBusy() {
 			return
@@ -2317,36 +2626,44 @@ func (u *natUI) action(id string) {
 			}
 		}
 	case id == "pin:clear":
-		if u.endpointTestBusy() {
+		if u.scanPickLocked() {
 			return
 		}
 		changed := m.pin != ""
 		m.pin = ""
 		u.mutateSettings(func(s *clientSettings) { s.Pin = "" })
+		u.noteScanPick()
 		if changed {
 			u.warpAutoReconnect(tr("已切换为自动选择：断开当前连接并重连…"))
 		}
 		u.invalidate()
 	case strings.HasPrefix(id, "row:"):
-		if u.endpointTestBusy() {
+		if u.scanPickLocked() {
 			return
 		}
 		pin := strings.TrimPrefix(id, "row:")
 		changed := m.pin != pin
 		m.pin = pin
 		u.mutateSettings(func(s *clientSettings) { s.Pin = m.pin })
+		u.noteScanPick()
 		if changed {
-			u.warpAutoReconnect(trf("已切换端点 %s：断开当前连接并重连…", pin))
+			u.warpAutoReconnect(trf("已切换节点 %s：断开当前连接并重连…", pin))
 		}
 		u.invalidate()
 	case id == "core":
 		u.doCore()
 	case id == "rescannow":
 		// In subscription mode the refresh button belongs to the node list on
-		// screen: re-download the subscriptions. Sweeping WARP endpoints there
+		// screen: re-download the subscriptions. Sweeping WARP nodes there
 		// refreshed a pool the mode never uses.
 		if u.m.set.ConnMode == "subscription" {
 			u.refreshSubscriptions()
+			return
+		}
+		// The same button starts the test and, once it is running, stops it.
+		if u.rescanBusy.Load() {
+			u.addLog(tr("正在停止延迟测试…"), false)
+			u.stopEndpointScan()
 			return
 		}
 		u.reloadEndpoints(true)
@@ -2673,18 +2990,67 @@ func (u *natUI) warpAutoReconnect(reason string) {
 
 // warpAutoReconnectAfterScan runs once the endpoint sweep has fully landed
 // and the cache has been re-applied: a live WARP session is moved onto the
-// fresh pool without waiting for a manual disconnect. A pinned selection is
-// dialled by the normal connect path; an auto selection just reconnects and
-// lets the connect pick the best of the new scan.
+// fresh pool without waiting for a manual disconnect.
+//
+// It also settles which node the session should aim at. A node the user picked
+// while the sweep was running is a fresh, explicit choice and wins outright.
+// Otherwise a manual selection before the sweep is replaced by the node the
+// sweep ranked first — i.e. the row right under 自动选择 — because a latency
+// test is a request for the fastest node, and keeping a stale pin made the
+// test look like it had done nothing.
 func (u *natUI) warpAutoReconnectAfterScan(scanErr error) {
 	if scanErr != nil {
 		return
 	}
-	if u.m.pin == "" {
-		u.warpAutoReconnect(tr("延迟测试完成：重新连接…"))
+	if !u.m.scanPickAt.Before(u.m.scanStartedAt) {
+		// The user chose during this sweep: dial exactly that.
+		if u.m.pin == "" {
+			u.warpAutoReconnect(tr("延迟测试完成：重新连接…"))
+			return
+		}
+		u.warpAutoReconnect(trf("延迟测试完成：重新连接到 %s…", u.m.pin))
 		return
 	}
-	u.warpAutoReconnect(trf("延迟测试完成：重新连接到 %s…", u.m.pin))
+	best, ok := u.fastestEndpoint()
+	if !ok {
+		// Nothing measured to move to: leave the current choice alone rather
+		// than reconnecting to the same node for no reason.
+		return
+	}
+	if u.m.pin != best.Endpoint {
+		if u.m.pin == "" {
+			u.addLog(trf("延迟测试完成：自动选择 %s（本次测速最快）", best.Endpoint), false)
+		} else {
+			u.addLog(trf("延迟测试完成：由手动节点切换为自动选择 %s（本次测速最快）", best.Endpoint), false)
+		}
+		u.m.pin = best.Endpoint
+		u.mutateSettings(func(s *clientSettings) { s.Pin = best.Endpoint })
+	}
+	u.warpAutoReconnect(trf("延迟测试完成：重新连接到 %s…", best.Endpoint))
+}
+
+// fastestEndpoint is the node a finished sweep puts directly under the 自动选择
+// row: the rows are latency-sorted (subnet diversity already applied by the
+// scan), so the first visible endpoint is exactly that node. Reading it from
+// the same list the table draws means the row the user sees highlighted is the
+// row the reconnect dials.
+//
+// The first row wins outright — that is the row right under 自动选择, which is
+// what a finished latency test promises. Only when it cannot be dialled (a row
+// restored from an older cache that never measured as working) does the pick
+// fall to the first row that can, rather than leaving the session on a node the
+// test was meant to replace.
+func (u *natUI) fastestEndpoint() (cachedEndpoint, bool) {
+	rows := u.visibleNodeRows()
+	if len(rows) > 0 && rows[0].Endpoint != "" && rows[0].Working {
+		return rows[0], true
+	}
+	for _, ce := range rows {
+		if ce.Working && ce.Endpoint != "" {
+			return ce, true
+		}
+	}
+	return cachedEndpoint{}, false
 }
 
 func (u *natUI) doCore() {

@@ -1475,11 +1475,33 @@ func (u *natUI) vpnNodesIn(cc string) []vpnGateNode {
 	return out
 }
 
+// vpnReachOrder is the auto-selection order: relays our connectivity pass could
+// not reach are pushed behind every relay that answered, keeping the existing
+// order inside each group. Unreachability never removes a relay — a route can
+// recover, and the handshake test is still the authority — but auto selection
+// must not hand the session a relay that cannot reach Google when an answering
+// one exists.
+func vpnReachOrder(nodes []vpnGateNode) []vpnGateNode {
+	live := make([]vpnGateNode, 0, len(nodes))
+	dead := make([]vpnGateNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Unreachable {
+			dead = append(dead, n)
+			continue
+		}
+		live = append(live, n)
+	}
+	return append(live, dead...)
+}
+
 // withProbeResult overlays this session's measured state onto a pool node.
 // A pool refresh rebuilds every vpnGateNode with empty probe fields, so the
 // list would fall back to 未检测 while the results still existed — reading them
 // from the id-keyed table keeps the rows truthful across rebuilds.
 func (u *natUI) withProbeResult(n vpnGateNode) vpnGateNode {
+	if u.m.vpnUnreachable[n.id()] {
+		n.Unreachable = true
+	}
 	r, ok := u.m.probeResults[n.id()]
 	if !ok {
 		return n
@@ -1577,12 +1599,28 @@ func vpnProbeSpeedText(bps int64) string {
 }
 
 // vpnCountrySub is the country row's right-hand line, matching the phone
-// client: the pool size and how many of its relays answered the probe.
-func vpnCountrySub(c vpnGateCountry) string {
+// client: the pool size, how many of its relays answered the local probe, and
+// how many our connectivity pass could not reach.
+func (u *natUI) vpnCountrySub(c vpnGateCountry) string {
 	if c.Responded > 0 {
 		return trf("%d 个 · %d 有响应", c.Count, c.Responded)
 	}
+	if dead := u.vpnCountryDead(c.CC); dead > 0 {
+		return trf("%d 个 · %d 无法连通", c.Count, dead)
+	}
 	return trf("%d 个", c.Count)
+}
+
+// vpnCountryDead counts the relays of one country the connectivity pass could
+// not reach, so the collapsed row already warns before it is expanded.
+func (u *natUI) vpnCountryDead(cc string) int {
+	n := 0
+	for _, node := range u.m.vpnNodes {
+		if strings.EqualFold(node.CountryShort, cc) && u.m.vpnUnreachable[node.id()] {
+			n++
+		}
+	}
+	return n
 }
 
 func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
@@ -1660,7 +1698,7 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 				// "自动选 X 里的节点" read as "automatic, all nodes" and made a
 				// 46-of-99 run look like the scope was broken. Say what it filters.
 				trf("只在 %s 国内自动选节点", vpnCountryName(row.country)),
-				vpnCountrySub(row.country), cur == row.cc && pin == "")
+				u.vpnCountrySub(row.country), cur == row.cc && pin == "")
 		case vpnRowNode:
 			u.vpnNodePopupRow(c, px, ry, pw, rowH, row.node, pin != "" && pin == row.node.id())
 		}
@@ -1679,6 +1717,11 @@ func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 	case u.m.vpnProbeBusy:
 		text = trf("延迟测试 %d/%d · %s · %s", u.m.vpnProbeDone, u.m.vpnProbeTotal,
 			u.m.vpnProbeNote, u.m.vpnProbeCurrent)
+	case u.m.vpnReachBusy:
+		// The reachability pass owns the line while it runs: it is what the
+		// red rows and the auto-selection skip are waiting on.
+		text = trf("连通性检查 %d/%d · 逐个节点访问 Google（真正的开放互联网）",
+			u.m.vpnReachDone, u.m.vpnReachTotal)
 	case u.m.vpnProbeTotal > 0:
 		text = trf("延迟测试完成 %d/%d · %s · 成功 %d / 失败 %d",
 			u.m.vpnProbeDone, u.m.vpnProbeTotal, u.m.vpnProbeNote, u.m.vpnProbeOK, u.m.vpnProbeFail)
@@ -1686,15 +1729,24 @@ func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 		text = tr("节点未检测 · 点「延迟测试」做真实 OpenVPN 握手与下载测速")
 	}
 	u.txt(c, x+24, y+2, w-48, h-10, text, u.f.f9, th.text)
-	if u.m.vpnProbeTotal > 0 {
-		ratio := float64(u.m.vpnProbeDone) / float64(u.m.vpnProbeTotal)
+	total := u.m.vpnProbeTotal
+	done := u.m.vpnProbeDone
+	if u.m.vpnReachBusy {
+		total, done = u.m.vpnReachTotal, u.m.vpnReachDone
+	}
+	if total > 0 {
+		ratio := float64(done) / float64(total)
 		if ratio > 1 {
 			ratio = 1
 		}
 		if ratio < 0 {
 			ratio = 0
 		}
-		u.fillRound(c, th.accent, u.r(x+16, y+h-7, (w-32)*ratio, 3), 2)
+		col := th.accent
+		if u.m.vpnReachBusy {
+			col = th.accent2
+		}
+		u.fillRound(c, col, u.r(x+16, y+h-7, (w-32)*ratio, 3), 2)
 	}
 }
 
@@ -1722,9 +1774,17 @@ func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 		plabel = tr("测试中…")
 		pcol = th.faint
 		pbg = th.chip
+	} else if u.m.vpnReachBusy {
+		// The connectivity check owns the probe goroutine and its ports; a
+		// press now queues the latency test instead of starting a second run.
+		plabel = tr("排队中…")
+		pcol = th.faint
+		pbg = th.chip
 	}
 	u.fillRound(c, pbg, probeR, ctrlRadius)
 	u.textC(c, plabel, u.f.f9, pcol, probeR)
+	// While the connectivity check runs the button stays live on purpose: the
+	// press queues the latency test instead of silently doing nothing.
 	if !u.m.vpnProbeBusy {
 		u.addSpot("vpnprobe", probeR, true)
 	}
@@ -1833,7 +1893,7 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 	}
 	best, ok := pickBest(results)
 	if !ok {
-		return nil, fmt.Errorf("缓存里没有可用的 WARP 端点")
+		return nil, fmt.Errorf("缓存里没有可用的 WARP 节点")
 	}
 	return &probeCarrier{opts: o, ce: best, run: mustParseProto(proto)}, nil
 }
@@ -1879,7 +1939,9 @@ func (u *natUI) probeRenderConfig(nodeID string) ([]byte, error) {
 	}
 	// WARP mode: probe through the same WARP base the session uses. A direct
 	// dial says nothing about a relay that is only reachable through the tunnel.
-	if c := u.probeCarrier; c != nil {
+	// probeBase (not probeCarrier) is the snapshot a worker publishes: the field
+	// is written by the probe goroutine and only read here.
+	if c := u.probeBase; c != nil {
 		prof, perr := parseOVPNProfile(node.Profile)
 		if perr != nil {
 			return nil, fmt.Errorf("节点 %s 的 OpenVPN 配置无效: %w", nodeID, perr)
@@ -1915,6 +1977,15 @@ func (u *natUI) runVPNProbe() {
 	nodes, scope := u.vpnProbeCandidates()
 	if len(nodes) == 0 {
 		u.addLog(tr("暂无可测速节点，请先点「刷新」获取节点"), true)
+		return
+	}
+	// The reachability pass and the handshake sweep drive the same isolated
+	// ports and the same probe goroutine: running both at once gave two cores
+	// one external-controller, and the second one read the first one's rows.
+	if u.m.vpnReachBusy {
+		u.addLog(tr("正在检查节点连通性，完成后自动开始延迟测试…"), false)
+		u.m.vpnProbeQueued = true
+		u.invalidate()
 		return
 	}
 	u.m.vpnProbeBusy = true
@@ -1968,18 +2039,18 @@ func (u *natUI) runVPNProbe() {
 		if subMode {
 			cfg.SkipReachCheck = true
 		} else if c, cerr := u.prepareProbeCarrier(); cerr == nil {
-			u.probeCarrier = c
+			u.probeBase = c
 			cfg.SkipReachCheck = true
 			u.sync(func() {
 				u.addLog(trf("测速经 WARP 底座 %s（与真实连接同一条路径）", c.ce.Endpoint), false)
 			})
 		} else {
 			u.sync(func() {
-				u.addLog(tr("未找到可用 WARP 端点，本次按直连测速："+cerr.Error()), true)
+				u.addLog(tr("未找到可用 WARP 节点，本次按直连测速："+cerr.Error()), true)
 			})
 		}
 		outcomes := RunOpenVPNProbe(ctx, cfg, pnodes)
-		u.probeCarrier = nil
+		u.probeBase = nil
 		u.sync(func() {
 			cancel()
 			vpnProbeCancelFn = nil
@@ -2052,7 +2123,7 @@ func (u *natUI) vpnCountryPopupRow(c *walk.Canvas, x, y, w, h float64, co vpnGat
 		col = th.accent
 	}
 	u.txt(c, x+68, y+(h-20)/2, w-68-134, 20, vpnCountryName(co), u.f.f10, col)
-	u.textR(c, vpnCountrySub(co), u.f.f8, th.faint, u.r(x+w-128, y+(h-18)/2, 112, 18))
+	u.textR(c, u.vpnCountrySub(co), u.f.f8, th.faint, u.r(x+w-128, y+(h-18)/2, 112, 18))
 	u.addSpot(id, r, true)
 }
 
@@ -2082,17 +2153,36 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 	if u.m.hover == id {
 		u.fillRound(c, th.cardHover, r, ctrlRadius)
 	}
-	u.circleFill(c, th.faint, x+20, y+h/2, 3)
-	// Slot only, coloured by class; the class word is inside the slot name.
-	u.txt(c, x+34, y+(h-20)/2, w-34-124, 20, u.vpnNodeSlot(n), u.f.f10, u.vpnClassColor(n.classKey()))
-	latCol := th.faint
-	switch n.ProbeState {
-	case "ok":
-		latCol = th.ok
-	case "fail":
-		latCol = rx(214, 69, 69)
+	// A relay our connectivity pass could not reach is red end to end: the dot
+	// and the slot name as well, so the row is identifiable at a glance and not
+	// only by the latency word on the right.
+	dead := n.Unreachable && n.ProbeState != "ok"
+	dotCol, slotCol := th.faint, u.vpnClassColor(n.classKey())
+	if dead && n.ProbeState != "fail" {
+		dotCol, slotCol = th.bad, th.bad
 	}
-	u.textR(c, vpnNodeLatencyLabel(n), u.f.f8, latCol, u.r(x+w-150, y+(h-18)/2, 96, 18))
+	u.circleFill(c, dotCol, x+20, y+h/2, 3)
+	// Slot only, coloured by class; the class word is inside the slot name.
+	u.txt(c, x+34, y+(h-20)/2, w-34-124, 20, u.vpnNodeSlot(n), u.f.f10, slotCol)
+	latCol := th.faint
+	label := vpnNodeLatencyLabel(n)
+	if dead {
+		// Our own reachability pass got nothing back from Google through this
+		// relay: red, and it says which check failed so it is not mistaken for
+		// the handshake test's 超时.
+		latCol, label = th.bad, tr("无法连通")
+		if n.ProbeState == "fail" {
+			latCol, label = rx(214, 69, 69), tr("超时")
+		}
+	} else {
+		switch n.ProbeState {
+		case "ok":
+			latCol = th.ok
+		case "fail":
+			latCol = rx(214, 69, 69)
+		}
+	}
+	u.textR(c, label, u.f.f8, latCol, u.r(x+w-150, y+(h-18)/2, 96, 18))
 	if cur {
 		u.textC(c, "✓", u.f.f10, th.accent, u.r(x+w-46, y, 28, h))
 	}

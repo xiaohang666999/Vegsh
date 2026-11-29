@@ -78,10 +78,10 @@ func TestVPNGatePickerTree(t *testing.T) {
 	if got := vpnNodeLatencyLabel(probed); !strings.Contains(got, "31ms") {
 		t.Fatalf("probed latency label = %q, want 31ms", got)
 	}
-	if got := vpnCountrySub(u.m.vpnCountries[0]); got != trf("%d 个 · %d 有响应", 3, 1) {
+	if got := u.vpnCountrySub(u.m.vpnCountries[0]); got != trf("%d 个 · %d 有响应", 3, 1) {
 		t.Fatalf("JP sub = %q", got)
 	}
-	if got := vpnCountrySub(u.m.vpnCountries[1]); got != trf("%d 个", 1) {
+	if got := u.vpnCountrySub(u.m.vpnCountries[1]); got != trf("%d 个", 1) {
 		t.Fatalf("US sub = %q", got)
 	}
 
@@ -96,5 +96,35 @@ func TestVPNGatePickerTree(t *testing.T) {
 	u.m.vpnExpanded = ""
 	if rows := u.vpnPopupRows(); len(rows) != 3 {
 		t.Fatalf("collapsed rows = %d, want 3", len(rows))
+	}
+}
+
+// A relay the connectivity pass could not reach keeps its slot number (the
+// picker must stay addressable) but sinks below every relay that answered, and
+// the country row says how many are affected.
+func TestVPNGateUnreachableRanksLast(t *testing.T) {
+	nodes := []vpnGateNode{
+		{CountryShort: "JP", CountryLong: "Japan", IP: "198.51.100.1", Port: 443, Proto: "tcp", Profile: "x", Class: "residential", PingMS: 10},
+		{CountryShort: "JP", CountryLong: "Japan", IP: "198.51.100.2", Port: 443, Proto: "tcp", Profile: "x", Class: "datacenter", PingMS: 20},
+		{CountryShort: "JP", CountryLong: "Japan", IP: "198.51.100.3", Port: 443, Proto: "tcp", Profile: "x", Class: "unknown", PingMS: 30},
+	}
+	u := &natUI{m: &natModel{set: clientSettings{Theme: themeLight}}}
+	u.m.vpnNodes = nodes
+	u.m.vpnCountries = vpnGateCountries(nodes)
+	// The fastest relay is the dead one: ordering must not hand it to auto.
+	u.m.vpnUnreachable = map[string]bool{nodes[0].id(): true}
+
+	got := u.vpnNodesIn("JP")
+	if len(got) != 3 {
+		t.Fatalf("rows = %d, want 3 (a dead relay is demoted, never dropped)", len(got))
+	}
+	if got[0].IP == nodes[0].IP {
+		t.Fatalf("unreachable relay still ranks first: %+v", got[0])
+	}
+	if !got[2].Unreachable || got[2].IP != nodes[0].IP {
+		t.Fatalf("tail = %s (unreachable=%v), want the dead relay", got[2].IP, got[2].Unreachable)
+	}
+	if sub := u.vpnCountrySub(u.m.vpnCountries[0]); !strings.Contains(sub, trf("%d", 1)) || !strings.Contains(sub, tr("无法连通")) {
+		t.Fatalf("country sub = %q, want it to mention the unreachable relay", sub)
 	}
 }

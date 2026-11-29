@@ -208,7 +208,10 @@ const settingsName = "settings.json"
 // usable rate.
 func defaultSettings() clientSettings {
 	return clientSettings{
-		Theme:             themeLight,
+		// Appearance follows the Windows app mode unless the user picks a
+		// side explicitly: a dark-system user is not greeted by a white
+		// window on first launch.
+		Theme:             themeAuto,
 		Lang:              langZH,
 		Proto:             protoAWG,
 		OuterProto:        protoWG,
@@ -362,8 +365,14 @@ func (s *clientSettings) normalize() {
 	}
 	switch s.Theme {
 	case themeLight, themeDark, themeAuto:
+	case "":
+		// Absent in an older file: nothing was ever chosen, so follow the
+		// system instead of forcing the light theme.
+		s.Theme = themeAuto
 	default:
-		s.Theme = themeLight
+		// A hand-edited nonsense value still needs a real theme; the system
+		// one is the same answer a fresh install gets.
+		s.Theme = themeAuto
 	}
 	switch s.Lang {
 	case langZH, langEN:

@@ -114,6 +114,11 @@ type vpnGateNode struct {
 	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时 / 下载中断).
 	// A bare 「失败」 left the user unable to tell a dead relay from a slow one.
 	ProbeErr string `json:"-"`
+	// Unreachable marks a relay this client's connectivity pass could not get
+	// a generate_204 back from. It is session-local (the next refresh measures
+	// again) and only ever used to paint the row red and to rank auto
+	// selection; the handshake test still decides whether a relay is usable.
+	Unreachable bool `json:"-"`
 }
 
 func (n vpnGateNode) endpoint() string { return net.JoinHostPort(n.IP, strconv.Itoa(n.Port)) }
@@ -1237,6 +1242,12 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 		addAll(abroad)
 	default:
 		addAll(valid)
+	}
+	// Auto selection skips the relays our connectivity pass could not reach to
+	// Google: they are only worth a retry after every answering relay. A pinned
+	// relay is exempt — an explicit choice is never reordered by a probe.
+	if pinNode == nil {
+		ordered = vpnReachOrder(ordered)
 	}
 	ordered = freshVPNGateNodes(ordered)
 	// Failure memory must never empty the country the user picked. Six relays
