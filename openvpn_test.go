@@ -98,6 +98,29 @@ func TestParseVPNGateCSV(t *testing.T) {
 	}
 }
 
+func TestParseVPNGateCSVStreamsRowsBeforeSorting(t *testing.T) {
+	row := func(host, ip, country, score string) string {
+		profile := strings.Replace(testOVPNProfile, "203.0.113.7", ip, 1)
+		return strings.Join([]string{
+			host, ip, score, "50", "1000", country, country,
+			"1", "1", "1", "1", "1", "test operator", "",
+			base64.StdEncoding.EncodeToString([]byte(profile)),
+		}, ",")
+	}
+	body := "*vpn_servers\n" + row("first.opengw.net", "203.0.113.10", "JP", "1") + "\n" +
+		row("second.opengw.net", "203.0.113.11", "US", "2") + "\n"
+	var streamed []vpnGateNode
+	nodes := parseVPNGateCSVEach([]byte(body), func(n vpnGateNode) {
+		streamed = append(streamed, n)
+	})
+	if len(streamed) != 2 || streamed[0].IP != "203.0.113.10" || streamed[1].IP != "203.0.113.11" {
+		t.Fatalf("streamed rows = %+v; want API order 10 then 11", streamed)
+	}
+	if len(nodes) != 2 || nodes[0].IP != "203.0.113.11" || nodes[1].IP != "203.0.113.10" {
+		t.Fatalf("final nodes = %+v; want ranked order 11 then 10", nodes)
+	}
+}
+
 // TestOpenVPNMTUNestedCap pins the MTU policy: mihomo defaults the openvpn
 // outbound to 1500 and VPN Gate profiles carry no MTU, so a UDP relay inside a
 // ~1280-byte base tunnel must be capped; a TCP relay rides a byte stream and

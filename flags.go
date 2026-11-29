@@ -107,10 +107,14 @@ type options struct {
 	// dnsLeak routes resolver queries through the tunnel and, in TUN mode,
 	// requests the core hijack port 53.
 	dnsLeak bool
-	// noGuard turns off the background health guard (the settings page's
-	// "数据面守护" switch, inverted): the session runs, but nothing probes it
-	// and nothing rebuilds it if it breaks.
+	// noGuard disables background automatic repair (the settings page's
+	// "数据面守护" switch, inverted). The GUI status loop still probes google
+	// while connected.
 	noGuard bool
+	// followDataGuardSetting makes a detached guard read the GUI's persisted
+	// switch each cycle, so turning repair off takes effect for a live GUI session.
+	// CLI-created guards leave this false and retain their default repair policy.
+	followDataGuardSetting bool
 	// earlyStop, when > 0, lets a scan stop verifying once that many durable
 	// endpoints are found. Set by the connect path (the user is waiting, and a
 	// connect needs one endpoint); 0 for a plain `scan`, which measures all.

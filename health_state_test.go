@@ -2,6 +2,27 @@ package main
 
 import "testing"
 
+func TestHealthGuardRepairPolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		opts       options
+		settingOn  bool
+		wantRepair bool
+	}{
+		{name: "CLI keeps default repair", opts: options{}, settingOn: false, wantRepair: true},
+		{name: "explicit no guard", opts: options{noGuard: true}, settingOn: true, wantRepair: false},
+		{name: "GUI setting on", opts: options{followDataGuardSetting: true}, settingOn: true, wantRepair: true},
+		{name: "GUI setting off", opts: options{followDataGuardSetting: true}, settingOn: false, wantRepair: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := healthGuardRepairEnabled(tt.opts, tt.settingOn); got != tt.wantRepair {
+				t.Errorf("healthGuardRepairEnabled() = %t, want %t", got, tt.wantRepair)
+			}
+		})
+	}
+}
+
 // A health repair rebuilds the session from state.json alone. Everything the
 // user asked for — the routing preset, the resolvers, DNS leak protection, the
 // custom domain lists — has to survive that round trip, or a repair silently

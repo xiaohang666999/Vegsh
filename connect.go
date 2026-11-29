@@ -487,16 +487,11 @@ func runConnectInner(ctx context.Context, opts options) error {
 			if opts.tunMode {
 				fmt.Fprintln(os.Stderr, errPal.warn("TUN mode requires running with administrator rights"))
 			}
-			// A CLI connect returns while its core keeps serving, so no process
-			// of ours is left to notice the moment the endpoint stops passing
-			// traffic - the "connected, nothing loads" state this whole file
-			// exists to prevent. Whichever frontend started it, the session
-			// gets one watcher; ensureSessionGuard is idempotent, and the GUI
-			// takes ownership of its own sessions from its status loop.
-			// The settings page's "数据面守护" switch is the one way out: with
-			// it off the session simply is not watched.
+			// A CLI connect returns while its core keeps serving, so a watcher
+			// must outlive this process. GUI-created guards follow the saved
+			// guardian switch during the session; CLI guards keep their default.
 			if !opts.noGuard {
-				ensureSessionGuard(state)
+				ensureSessionGuard(state, opts.followDataGuardSetting)
 			}
 			return nil
 		}
@@ -697,7 +692,7 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 			// Psiphon-aware: it repairs a Psiphon session by restarting Psiphon,
 			// never by rotating the underlay (see psiphon_health.go).
 			if !opts.noGuard {
-				ensureSessionGuard(state)
+				ensureSessionGuard(state, opts.followDataGuardSetting)
 			}
 			return nil
 		}
@@ -1030,7 +1025,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					fmt.Fprintln(os.Stderr, errPal.warn("TUN mode requires running with administrator rights"))
 				}
 				if !opts.noGuard {
-					ensureSessionGuard(state)
+					ensureSessionGuard(state, opts.followDataGuardSetting)
 				}
 				return nil
 			}
@@ -1903,11 +1898,12 @@ func runStatusCmd(ctx context.Context, opts options) error {
 	}
 	// A live run can report the current exit even if state was lost.
 	if state.Connected && state.MixedPort > 0 {
-		// A connected session must never be left unattended, and status is the
-		// one command run against a session that may have gone wrong: if the
-		// guard is gone (killed, crashed, its claim stale), a successor starts
-		// here. No-op when the session already has an owner.
-		ensureSessionGuard(state)
+		// Status may replace a dead watcher, but it must not start one when the
+		// GUI's guardian switch is off. A replacement follows that setting so a
+		// later switch-off keeps this session in monitor-only mode.
+		if !opts.noGuard && loadSettings().AutoRepair {
+			ensureSessionGuard(state, true)
+		}
 		if probe, perr := fetchExitProbe(state.MixedPort); perr == nil {
 			state.ExitIP = probe.ExitIP
 			if probe.Country != "" {

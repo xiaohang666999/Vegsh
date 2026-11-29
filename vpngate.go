@@ -705,7 +705,7 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 			return false
 		}
 		stageMsg("VPN Gate 经 WARP 底座获取节点列表…")
-		wn, werr := fetchVPNGateNodesViaWARP(ctx, results, run, loadVPNGateUnderlay())
+		wn, werr := fetchVPNGateNodesViaWARP(ctx, results, run, loadVPNGateUnderlay(), nil)
 		if werr == nil && len(wn) > 0 {
 			fresh = wn
 			return true
@@ -811,7 +811,7 @@ func vpnGateProxyClient(mixedPort int, timeout time.Duration) *http.Client {
 // through that same netstack before closing it. Measuring through the tunnel is
 // what makes the numbers usable on a network that blocks direct TCP, and it is
 // exactly what the Android client does.
-func fetchVPNGateNodesViaWARP(ctx context.Context, results []cachedEndpoint, run protoRun, prefer string) ([]vpnGateNode, error) {
+func fetchVPNGateNodesViaWARP(ctx context.Context, results []cachedEndpoint, run protoRun, prefer string, onNode func(vpnGateNode)) ([]vpnGateNode, error) {
 	outer = nil
 	t, err := newTunnel(run)
 	if err != nil {
@@ -841,7 +841,7 @@ func fetchVPNGateNodesViaWARP(ctx context.Context, results []cachedEndpoint, run
 			lastErr = ferr
 			continue
 		}
-		nodes := parseVPNGateCSV(body)
+		nodes := parseVPNGateCSVEach(body, onNode)
 		if len(nodes) == 0 {
 			lastErr = fmt.Errorf("VPN Gate 节点列表为空")
 			continue
@@ -962,6 +962,13 @@ func fetchVPNGateOverStack(ctx context.Context, t tunnel) ([]byte, error) {
 // silently shift every later column under a naive SplitN, moving a valid node
 // into the profile field or dropping it entirely.
 func parseVPNGateCSV(raw []byte) []vpnGateNode {
+	return parseVPNGateCSVEach(raw, nil)
+}
+
+// parseVPNGateCSVEach emits a node as soon as its row is decoded. The GUI uses
+// this callback to grow the refreshed country list incrementally instead of
+// leaving the picker blank until classification and ordering have finished.
+func parseVPNGateCSVEach(raw []byte, onNode func(vpnGateNode)) []vpnGateNode {
 	var clean strings.Builder
 	for _, line := range strings.Split(string(raw), "\n") {
 		t := strings.TrimSpace(line)
@@ -1025,7 +1032,7 @@ func parseVPNGateCSV(raw []byte) []vpnGateNode {
 		if strings.HasPrefix(strings.ToLower(host), "public-vpn") {
 			class = "datacenter"
 		}
-		out = append(out, vpnGateNode{
+		node := vpnGateNode{
 			HostName:     host,
 			IP:           ip,
 			Port:         ovpn.Port,
@@ -1039,7 +1046,11 @@ func parseVPNGateCSV(raw []byte) []vpnGateNode {
 			Operator:     strings.TrimSpace(rec[12]),
 			Class:        class,
 			Profile:      string(prof),
-		})
+		}
+		out = append(out, node)
+		if onNode != nil {
+			onNode(node)
+		}
 		if len(out) >= vpnGateMaxNodes {
 			break
 		}
@@ -1787,7 +1798,7 @@ type probeResult struct {
 // that as "1ms" would rank dead relays first. The pool is ordered by line class
 // + this client's measured speed + the API's own ping, and 延迟测试 fills exact
 // numbers with a real OpenVPN handshake.
-func fetchVPNGateViaSubscription(ctx context.Context, proxies []ProxySpec, active string) ([]vpnGateNode, error) {
+func fetchVPNGateViaSubscription(ctx context.Context, proxies []ProxySpec, active string, onNode func(vpnGateNode)) ([]vpnGateNode, error) {
 	if len(proxies) == 0 {
 		return nil, fmt.Errorf("订阅模式还没有导入节点，请先在「节点」页导入订阅")
 	}
@@ -1799,7 +1810,7 @@ func fetchVPNGateViaSubscription(ctx context.Context, proxies []ProxySpec, activ
 		if err != nil {
 			return err
 		}
-		nodes := parseVPNGateCSV(raw)
+		nodes := parseVPNGateCSVEach(raw, onNode)
 		if len(nodes) == 0 {
 			return fmt.Errorf("VPN Gate 返回的列表为空")
 		}
