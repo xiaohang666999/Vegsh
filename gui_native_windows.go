@@ -100,33 +100,9 @@ type natModel struct {
 	probeResults    map[string]probeResult
 	vpnProbeCurrent string
 	vpnProbeNote    string // scope: 全部 / 指定国家 / 指定节点
-	// vpnProbeQueued records a 延迟测试 pressed while the reachability pass was
-	// still running: it starts the moment that pass finishes.
-	vpnProbeQueued bool
-	// vpnReachBusy is true while the reachability pass runs, so a second
-	// refresh cannot start a second one over the same relays.
-	vpnReachBusy bool
-	// vpnReachNote is the picker header's progress line for that pass.
-	vpnReachNote string
-	// vpnReachTotal / vpnReachDone drive that progress line.
-	vpnReachTotal int
-	vpnReachDone  int
-	// vpnReconnectAfterReach is set by a forced refresh while an OpenVPN exit
-	// is live: the reconnect fires once the reachability pass has painted the
-	// dead relays, so the new session is ranked with them already skipped.
-	vpnReconnectAfterReach bool
-	// vpnUnreachable is what this client measured about the relays' reach to
-	// Google, keyed by node id. VPN Gate's own Ping column says nothing about
-	// whether the relay can reach the open internet, so a refresh TCP-probes
-	// www.gstatic.com from here and every relay that did not answer is shown
-	// red and pushed behind the answering ones (see vpnGateReachOrder). A
-	// relay that answered is never "green": only the OpenVPN handshake test
-	// proves it can carry traffic.
-	vpnUnreachable map[string]bool
-
-	endpoints []cachedEndpoint
-	pin       string
-	scanFresh bool
+	endpoints       []cachedEndpoint
+	pin             string
+	scanFresh       bool
 	// scanStopped marks a sweep the user stopped with 延迟测试: the rows on
 	// screen are the ones verified before the stop, not a complete scan.
 	scanStopped bool
@@ -1518,7 +1494,6 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	u.m.vpnScroll = 0
 	u.m.vpnPoolBusy = true
 	u.m.vpnPoolNote = tr("正在获取 VPN Gate 节点…")
-	u.addLog(tr("正在获取 VPN Gate 节点…"), false)
 	u.invalidate()
 	publishNode := func(node vpnGateNode) {
 		u.sync(func() {
@@ -1543,23 +1518,20 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 			case len(fresh) > 0:
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
-				// A refresh fetches the list and then proves reachability;
-				// the latency/speed columns still stay 未检测 until the user
-				// presses 延迟测试, because only that pass carries traffic.
+				// A refresh is a pure list fetch: no ping, no probe, no tunnel.
+				// Every row stays 未检测 until the user presses 延迟测试, which
+				// is the only action that sends traffic through a relay.
 				u.m.vpnMeasured = false
-				// The list is in: prove which relays can reach Google at
-				// all. This is what paints the dead ones red and keeps auto
-				// selection off them, and it runs through each relay's own
-				// tunnel so it measures the path a session would take.
+				// A new list invalidates nothing it does not already own:
+				// the rows come back as 未检测 and the previous run's results
+				// are dropped so a stale 延迟 cannot survive the refresh.
+				u.m.probeResults = nil
 				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
-				u.startVPNReachPass(fresh)
 				// 手动刷新成功后自动重新连接：OpenVPN 出口开着时，新的节点
 				// 池落在了最优的位置，让会话直接吃下新列表。
-				// The reconnect waits for the reachability pass, so the
-				// session is ranked with the red rows already known.
 				if forced && u.openvpnExitActive() && !u.m.working && !u.m.connecting {
-					u.m.vpnReconnectAfterReach = true
+					u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
 				}
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
@@ -1584,182 +1556,6 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	}()
 }
 
-// endReachPass clears the reachability pass' busy state and starts a 延迟测试
-// the user queued while it ran. Without this, a pass that bails out early (no
-// carrier, window closing) would leave the queue armed and the test would never
-// start.
-func (u *natUI) endReachPass() {
-	u.m.vpnReachBusy = false
-	u.m.vpnReachNote = ""
-	if u.m.vpnProbeQueued && !u.m.vpnProbeBusy {
-		u.m.vpnProbeQueued = false
-		u.m.vpnProbeDone = 0
-		u.runVPNProbe()
-	}
-	u.invalidate()
-}
-
-// startVPNReachPass probes every relay's reach to Google (generate_204 through
-// the relay's own tunnel) and records the ones that did not answer. The picker
-// paints those red and auto selection skips them.
-//
-// It runs off the GUI thread; every model write is marshalled back. A second
-// refresh while this one runs is ignored rather than queued: the newer list
-// starts its own pass.
-func (u *natUI) startVPNReachPass(nodes []vpnGateNode) {
-	if len(nodes) == 0 || u.m.vpnReachBusy {
-		return
-	}
-	u.m.vpnReachBusy = true
-	u.m.vpnReachTotal = len(nodes)
-	u.m.vpnReachDone = 0
-	u.m.vpnReachNote = tr("正在检查节点连通性…")
-	u.m.vpnUnreachable = map[string]bool{}
-	u.invalidate()
-
-	// Snapshot the work on the GUI thread; workers must not touch the model.
-	pnodes := make([]ProbeNode, 0, len(nodes))
-	for _, n := range nodes {
-		pnodes = append(pnodes, ProbeNode{
-			ID:     n.id(),
-			Region: strings.ToUpper(n.CountryShort),
-			Server: n.IP,
-			Port:   n.Port,
-			Proto:  n.Proto,
-		})
-	}
-	// Subscription mode dials through the front node (the renderer handles
-	// that), so no WARP carrier is needed or started there.
-	if u.m.set.ConnMode == "subscription" {
-		u.startSubReachPass(pnodes)
-		return
-	}
-	go func() {
-		// The pass dials through the same carrier a session uses: without one
-		// the reach numbers would describe a route no session takes. Resolving
-		// it here (not on the GUI thread) keeps the window responsive — account
-		// registration alone can take seconds.
-		carrier, cerr := u.prepareProbeCarrier()
-		// Bail out before starting a core: the window can close while the
-		// pass is still queued behind a refresh.
-		if u.ctx.Err() != nil {
-			u.sync(func() {
-				u.m.vpnReachBusy = false
-				u.m.vpnReachNote = ""
-				u.invalidate()
-			})
-			return
-		}
-		ctx, cancel := context.WithTimeout(u.ctx, probeReachBudget)
-		defer cancel()
-		cfg := DefaultProbeConfig()
-		cfg.MixedPort = probeReachMixedPort
-		cfg.APIPort = probeReachAPIPort
-		cfg.Concurrency = probeReachConcurrency
-		cfg.SkipReachCheck = true
-		cfg.Render = u.probeRenderConfig
-		// The renderer reads the base off the UI; publish it for the pass and
-		// take it back when the pass is done.
-		u.probeBase = carrier
-		defer func() { u.probeBase = nil }()
-		cfg.Log = func(s string) {
-			u.sync(func() { u.addLog(s, false) })
-		}
-		cfg.Progress = func(done, total int, current string) {
-			u.sync(func() {
-				u.m.vpnReachDone = done
-				u.m.vpnReachTotal = total
-				u.invalidate()
-			})
-		}
-		if carrier == nil {
-			// No WARP base to probe through: every relay would be measured
-			// from a route the session never takes, so say so and skip
-			// instead of painting the whole list red.
-			u.sync(func() {
-				if cerr != nil {
-					u.addLog(tr("未能建立测速底座，跳过连通性检查：")+cerr.Error(), false)
-				}
-				u.endReachPass()
-			})
-			return
-		}
-		dead := runReachPass(ctx, cfg, pnodes)
-		u.sync(func() {
-			u.m.vpnUnreachable = dead
-			u.m.vpnReachDone = len(pnodes)
-			u.endReachPass()
-			if len(dead) > 0 {
-				u.addLog(trf("节点连通性检查：%d 个节点无法访问 Google（已标红，自动选择跳过）", len(dead)), false)
-			} else if len(pnodes) > 0 {
-				u.addLog(trf("节点连通性检查：%d 个节点均可访问 Google", len(pnodes)), false)
-			}
-			u.invalidate()
-		})
-		// A forced refresh asked for a reconnect once the ranking was honest.
-		u.sync(func() {
-			if !u.m.vpnReconnectAfterReach {
-				return
-			}
-			u.m.vpnReconnectAfterReach = false
-			if u.openvpnExitActive() && !u.m.working && !u.m.connecting {
-				u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
-			}
-		})
-	}()
-}
-
-// startSubReachPass is the subscription-mode reachability pass: the relays are
-// dialled through the imported front node the session itself uses (the probe
-// renderer builds that chain), so the answer describes the real path.
-func (u *natUI) startSubReachPass(pnodes []ProbeNode) {
-	go func() {
-		// Bail out before starting a core: the window can close while the
-		// pass is still queued behind a refresh.
-		if u.ctx.Err() != nil {
-			u.sync(u.endReachPass)
-			return
-		}
-		ctx, cancel := context.WithTimeout(u.ctx, probeReachBudget)
-		defer cancel()
-		cfg := DefaultProbeConfig()
-		cfg.MixedPort = probeReachMixedPort
-		cfg.APIPort = probeReachAPIPort
-		cfg.Concurrency = probeReachConcurrency
-		cfg.SkipReachCheck = true
-		cfg.Render = u.probeRenderConfig
-		cfg.Log = func(s string) {
-			u.sync(func() { u.addLog(s, false) })
-		}
-		cfg.Progress = func(done, total int, current string) {
-			u.sync(func() {
-				u.m.vpnReachDone = done
-				u.m.vpnReachTotal = total
-				u.invalidate()
-			})
-		}
-		dead := runReachPass(ctx, cfg, pnodes)
-		u.sync(func() {
-			u.m.vpnUnreachable = dead
-			u.m.vpnReachDone = len(pnodes)
-			u.endReachPass()
-			if len(dead) > 0 {
-				u.addLog(trf("节点连通性检查：%d 个节点无法访问 Google（已标红，自动选择跳过）", len(dead)), false)
-			}
-			u.invalidate()
-		})
-		u.sync(func() {
-			if !u.m.vpnReconnectAfterReach {
-				return
-			}
-			u.m.vpnReconnectAfterReach = false
-			if u.openvpnExitActive() && !u.m.working && !u.m.connecting {
-				u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
-			}
-		})
-	}()
-}
-
 // loadVPNGateCacheOnly fills the picker from the on-disk cache. No network
 // request, no classification lookup and no TCP probe: startup, switch toggle
 // and opening the region picker must never fetch or measure anything. Only the
@@ -1772,14 +1568,15 @@ func (u *natUI) loadVPNGateCacheOnly() {
 	u.m.vpnNodes = nodes
 	u.m.vpnCountries = vpnGateCountries(nodes)
 	// A fresh read carries no measurements: rows show 未检测 until the user
-	// runs the manual OpenVPN handshake/speed test.
+	// runs the manual ping test.
 	u.m.vpnMeasured = false
 }
 
 // fetchVPNGatePool pulls the node list and classifies it off the GUI thread.
-// It deliberately does NOT measure latency: a refresh is a pure list fetch.
-// The only latency/speed numbers shown are real OpenVPN handshake + download
-// results produced by the manual 延迟测试 button.
+// It deliberately does NOT measure latency: a refresh is a pure list fetch and
+// nothing is pinged behind the user's back. The only latency shown is the real
+// Google round trip produced by the manual 延迟测试 button, and that pass writes
+// nothing to the run log.
 func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, string, error) {
 	mode := u.m.set.ConnMode
 	st, stateErr := loadState()
@@ -1800,7 +1597,6 @@ func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, strin
 	if mode != "subscription" && !connected {
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("正在经 WARP 获取节点…")
-			u.addLog(tr("正在经 WARP 获取节点…"), false)
 			u.invalidate()
 		})
 		nodes, werr := u.fetchVPNGatePoolViaWARP(onNode)
@@ -1810,9 +1606,6 @@ func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, strin
 		if werr == nil {
 			werr = fmt.Errorf("WARP 隧道返回的节点列表为空")
 		}
-		u.sync(func() {
-			u.addLog(trf("经 WARP 获取节点失败：%s，尝试直连…", vpnShortErr(werr)), false)
-		})
 		raw, derr := fetchVPNGateDirect(u.ctx)
 		if derr == nil {
 			nodes = parseAndClassify(raw, nil)
@@ -1830,7 +1623,6 @@ func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, strin
 	if mode != "subscription" && connected {
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("正在经当前 WARP 连接获取节点…")
-			u.addLog(tr("正在经当前 WARP 连接获取节点…"), false)
 			u.invalidate()
 		})
 		raw, perr := fetchVPNGateViaProxy(u.ctx, st.MixedPort)
@@ -1842,9 +1634,6 @@ func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, strin
 			perr = fmt.Errorf("VPN Gate 返回的列表为空")
 		}
 		proxyErr = perr
-		u.sync(func() {
-			u.addLog(trf("经当前 WARP 连接获取失败：%s，尝试直连…", vpnShortErr(perr)), false)
-		})
 	}
 
 	directErr := error(nil)
@@ -1874,19 +1663,11 @@ func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, strin
 	if mode == "subscription" {
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("直连不可用，正在经订阅节点获取节点…")
-			u.addLog(tr("直连不可用，正在经订阅节点获取节点…"), false)
 			u.invalidate()
 		})
 		var lastErr error
 		fronts := subscriptionFronts(u.m.set)
-		for i, front := range fronts {
-			if i > 0 {
-				prev := fronts[i-1]
-				u.sync(func() {
-					u.addLog(trf("前置节点 %s 不可用，换下一个…", prev), false)
-					u.invalidate()
-				})
-			}
+		for _, front := range fronts {
 			nodes, serr := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front, onNode)
 			if serr == nil && len(nodes) > 0 {
 				return nodes, "订阅节点", nil
@@ -1908,7 +1689,6 @@ func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, strin
 
 	u.sync(func() {
 		u.m.vpnPoolNote = tr("直连不可用，正在经 WARP 获取节点…")
-		u.addLog(tr("直连不可用，正在经 WARP 获取节点…"), false)
 		u.invalidate()
 	})
 	nodes, werr := u.fetchVPNGatePoolViaWARP(onNode)

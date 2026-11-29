@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,6 +21,11 @@ import (
 // ---------------------------------------------------------------------------
 // OpenVPN 出口地区弹窗的「延迟测试」。
 //
+// 这一遍只做一件事：让流量真的经该节点自己的隧道走一趟，请求 Google 的
+// generate_204，拿回 2xx/3xx 就算这个节点「能连通」，并记下从内核就绪到首包
+// 返回的毫秒数作为延迟。**不再做下载测速**：吞吐量那一步既慢又需要真实流量
+// 预算，而这一栏要回答的问题只是「这个节点通不通、有多快响应」。
+//
 // 为什么必须严格隔离端口 / WorkDir / 进程：
 //   - 线上正在运行的内核占用 7890（mixed）与 9090（controller），并把配置写在
 //     core/config.yaml。探针若复用这些端口或目录，轻则绑定失败，重则把线上
@@ -33,36 +37,33 @@ import (
 //     那个看门狗在客户端退出时会去改系统代理、写 state.json、清理会话——这
 //     些宿主状态都是探针绝对不能碰的。探针内核一律由本文件显式 Stop() 回收。
 //   - 同理不调用 warmupOpenVPN：它内部写包级全局 connectStage/stageMsg 钩子，
-//     并发探测多个节点时进度文案会互相串扰。这里自带一个无全局状态的握手循环，
-//     日志只走 cfg.Log。
+//     并发探测多个节点时进度文案会互相串扰。这里自带一个无全局状态的握手循环。
 // ---------------------------------------------------------------------------
 
 // ProbeNode 是一个待探测的 OpenVPN 出口节点。ID 为 vpnGateNode.id()（例如
-// "ca-179.194.130.222-995"），Region 仅用于日志展示；调用方应传入「当前地区
-// Top N、已按优先级排好序」的候选，本文件只做截断 TopN，不做地区筛选。
+// "ca-179.194.130.222-995"），Region 仅用于日志展示；调用方应传入已排好序的
+// 候选，本文件只做截断 TopN，不做地区筛选。
 type ProbeNode struct {
 	ID     string
 	Region string
 	// Server / Port are the relay's own TCP endpoint. They are only used for a
 	// cheap reachability pre-check: a relay whose port does not answer a SYN in
 	// three seconds cannot complete an OpenVPN handshake either, and finding
-	// that out by spending the full 30s node budget (plus a core start) is what
+	// that out by spending the full node budget (plus a core start) is what
 	// made an 8-node sweep look like "everything failed".
 	Server string
 	Port   int
 	Proto  string
 }
 
-// ProbeOutcome 是单个节点的真实探测结果。
-//   - HandshakeMS：从内核就绪到 generate_204 首次返回 2xx/3xx 的耗时（毫秒）。
-//   - Bps / Bytes：真实下载测速；只有 probeThroughput 收满 BytesPerNode 字节
-//     才会记为成功，Bytes 即收满的字节数，Bps 为这些字节/耗时。
-//   - Stage：失败/结果所处阶段，取值 "start" / "handshake" / "download" / "ok"。
+// ProbeOutcome 是单个节点的探测结果。
+//   - HandshakeMS：从内核就绪到 generate_204 首次返回 2xx/3xx 的耗时（毫秒），
+//     也就是节点行上显示的那个延迟。
+//   - Stage：失败/结果所处阶段，取值 "start" / "handshake" / "ok"。下载阶段
+//     已经移除，所以不会再出现 "download"。
 type ProbeOutcome struct {
 	NodeID      string
 	HandshakeMS int64
-	Bps         int64
-	Bytes       int64
 	Stage       string
 	Err         error
 }
@@ -72,8 +73,6 @@ type ProbeOutcome struct {
 // 节点 dialer-proxy」的临时 mihomo config.yaml；Log 为日志出口（可为 nil）。
 type ProbeConfig struct {
 	TopN           int
-	BytesPerNode   int
-	TotalBytes     int64
 	PerNodeTimeout time.Duration
 	Concurrency    int
 	MixedPort      int
@@ -106,51 +105,30 @@ const (
 	// 会把大量本来能握手的节点直接标成「端口不可达」。用户实测同一批节点
 	// 以往 80% 可用，现在只剩 5/46，主要就是这一条杀掉的。
 	probeReachTimeout = 6 * time.Second
-	// 下载采样下限：低于这个字节数算不出可信速率，高于它即使连接中途断掉
-	// 也按「已实测」记录（VPN Gate 家宽节点经常传一半就断）。
-	//
-	// 8 KiB 而不是 64 KiB：4 秒窗口下 64 KiB 等于要求 ≥16 KB/s，一条实测
-	// 11.6 KB/s 的家宽节点（4 秒收到 46,480 字节）会被判成「失败」——它其实
-	// 能用，只是慢。慢节点该以低速率排在队尾，而不是从列表里消失。
-	// 8 KiB 只是过滤噪声（<2 KB/s），不是可用性门槛。
-	probeMinSampleBytes = 8 << 10
-	// probeDownloadWindow is how long one relay's downlink is measured. Time
-	// based, not byte based: a byte-count sample small enough to fit a slow relay
-	// finishes inside TCP slow start and reports a burst as the sustained rate.
-	probeDownloadWindow = 4 * time.Second
 	// 明文 HTTP 即可证明出口转发了字节，避免高延迟链路上反复做 TLS 握手。
 	probeHandshakeURL = "http://www.gstatic.com/generate_204"
 )
 
-// errProbeBudget 表示全局下载预算耗尽、该节点跳过下载（并非节点本身故障）。
-var errProbeBudget = errors.New("总下载流量预算已用尽，跳过该节点下载")
-
-// DefaultProbeConfig 返回默认参数：默认测全部节点（TopN=0）、单节点 48KiB、
-// 总上限 16MiB、单节点 30s、并发 6、独立端口。
+// DefaultProbeConfig 返回默认参数：默认测调用方给的全部节点（TopN=0）、
+// 单节点 30s、并发 6、独立端口。
 //
-// 参数全部来自实测：VPN Gate 的匿名家宽中继握手要 10-16 秒（靠 10 秒的
-// 请求超时接力重试才握上），下行常见 5-70 KB/s，单连接传到约 300KB 会被掐断。
-// 所以单节点预算 30 秒、样本只取 48KiB、收到 16KiB 就按实测速率记：
-// 握手必须是真的（一次完整的 generate_204 往返），但下载只取够算速率的一小段，
-// 否则「握手成功但下载没跑完」会被误判成失败，整表看起来就是 0 成功。
+// 参数全部来自实测：VPN Gate 的匿名家宽中继经隧道建链要 5-17 秒（靠 9 秒的
+// 请求超时接力重试才握上），所以单节点预算 30 秒；一遍只请求 generate_204，
+// 不再下载任何数据，因此一轮测速既不会吃掉用户流量，也不会被下行速率拖长。
 // WorkDir / CoreBin / Render / Log 需由调用方补齐：WorkDir 为空时自动建系统
 // 临时目录（绝不是 core/），CoreBin 为空时回退到可执行文件旁的 core/mihomo.exe。
 func DefaultProbeConfig() ProbeConfig {
 	return ProbeConfig{
 		// TopN 0 = 测调用方给的全部节点。「全部」就该是全部：只测前 12 个时，
 		// 用户看到的列表里其余节点仍是「未检测」，看上去就像整批失败。
-		TopN:         0,
-		BytesPerNode: 512 << 10,
-		TotalBytes:   16 << 20,
-		// 42s = 6s 端口预检 + 30s 握手窗口（openvpnHandshakeTimeout）+ 4s 下载采样
-		// + 2s 余量。预检从 2s 提到 6s 后，原来的 35s 会把握手窗口挤到 25s，
-		// 预检放过的节点又会在握手中途被 nodeCtx 截断——等于换个地方误杀。
-		PerNodeTimeout: 42 * time.Second,
+		TopN: 0,
+		// 30s = 6s 端口预检 + 握手窗口 + 余量。只剩握手一步之后不需要再为下载
+		// 采样留时间，但 VPN Gate 家宽节点经隧道建链偏慢，30s 仍是实测的安全值。
+		PerNodeTimeout: 30 * time.Second,
 		// 10 rather than 6: every relay is mostly waiting on its own OpenVPN
 		// handshake (5-17s), so extra slots cost no bandwidth and cut a 46-node
-		// run from ~8 rounds to ~5. The 4s download window still measures each
-		// node on its own connection; ten concurrent 48KiB samples do not
-		// meaningfully compete for the uplink.
+		// run from ~8 rounds to ~5. A generate_204 response is a few hundred
+		// bytes, so ten concurrent requests cost nothing at all.
 		Concurrency: 10,
 		MixedPort:   defaultProbeMixedPort,
 		APIPort:     defaultProbeAPIPort,
@@ -165,12 +143,6 @@ func normalizeProbeConfig(cfg ProbeConfig) (ProbeConfig, func()) {
 	d := DefaultProbeConfig()
 	if cfg.TopN < 0 {
 		cfg.TopN = d.TopN
-	}
-	if cfg.BytesPerNode <= 0 {
-		cfg.BytesPerNode = d.BytesPerNode
-	}
-	if cfg.TotalBytes <= 0 {
-		cfg.TotalBytes = d.TotalBytes
 	}
 	if cfg.PerNodeTimeout <= 0 {
 		cfg.PerNodeTimeout = d.PerNodeTimeout
@@ -203,8 +175,9 @@ func normalizeProbeConfig(cfg ProbeConfig) (ProbeConfig, func()) {
 	return cfg, cleanup
 }
 
-// RunOpenVPNProbe 对 nodes 的前 TopN 个节点做真实 OpenVPN 握手 + 真实下载测速。
-// 全程受 ctx 取消控制，返回与输入顺序一一对应的 []ProbeOutcome。
+// RunOpenVPNProbe 对每个节点做一次真实连通性测试：另起隔离内核 → 等就绪 →
+// 经该节点的 OpenVPN 出站请求 generate_204 → 回收。全程受 ctx 取消控制，
+// 返回与输入顺序一一对应的 []ProbeOutcome。
 func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []ProbeOutcome {
 	cfg, cleanup := normalizeProbeConfig(cfg)
 	defer cleanup()
@@ -227,18 +200,15 @@ func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []
 		return outcomes
 	}
 	if cfg.Render == nil {
-		return failAll(errors.New("Render 回调未设置"))
+		return failAll(fmt.Errorf("Render 回调未设置"))
 	}
 	if cfg.CoreBin == "" {
-		return failAll(errors.New("未定位到 mihomo.exe（CoreBin 为空）"))
+		return failAll(fmt.Errorf("未定位到 mihomo.exe（CoreBin 为空）"))
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return failAll(fmt.Errorf("创建隔离 WorkDir 失败: %w", err))
 	}
 
-	// 全局下载预算，原子扣减，供所有并发 worker 共享。
-	remaining := new(atomic.Int64)
-	remaining.Store(cfg.TotalBytes)
 	// 完成计数，供 UI 进度回调跨并发槽汇总。
 	done := new(atomic.Int64)
 
@@ -246,59 +216,39 @@ func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []
 	if conc > len(nodes) {
 		conc = len(nodes)
 	}
-	jobs := make(chan int)
 	var wg sync.WaitGroup
+	idx := new(atomic.Int64)
 	for slot := 0; slot < conc; slot++ {
 		wg.Add(1)
 		go func(slot int) {
 			defer wg.Done()
-			for idx := range jobs {
-				// 每个 slot 固定占用一组端口，节点在该 slot 内串行，端口可复用；
-				// 不同 slot 端口错开，因此多个探针内核可真正并发而互不抢端口。
-				if cfg.Progress != nil {
-					cfg.Progress(int(done.Load()), len(nodes), nodes[idx].ID)
+			for {
+				i := int(idx.Add(1) - 1)
+				if i >= len(nodes) {
+					return
 				}
-				outcomes[idx] = runOneProbe(ctx, cfg, nodes[idx], idx, slot, remaining)
+				if ctx.Err() != nil {
+					outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "start", Err: ctx.Err()}
+					continue
+				}
+				outcomes[i] = runOneProbe(ctx, cfg, nodes[i], i, slot)
+				n := done.Add(1)
 				if cfg.Progress != nil {
-					cfg.Progress(int(done.Add(1)), len(nodes), nodes[idx].ID)
+					cfg.Progress(int(n), len(nodes), nodes[i].ID)
 				}
 			}
 		}(slot)
 	}
-
-feed:
-	for i := range nodes {
-		select {
-		case <-ctx.Done():
-			break feed // 取消后不再领取新节点
-		case jobs <- i:
-		}
-	}
-	close(jobs)
 	wg.Wait()
-
-	// 因取消而从未被领取的节点，补一个明确的「已取消」结果。
-	for i := range outcomes {
-		if outcomes[i].Stage == "" {
-			outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "start", Err: ctx.Err()}
-		}
-	}
-	ok := 0
-	for _, o := range outcomes {
-		if o.Stage == "ok" && o.Err == nil {
-			ok++
-		}
-	}
-	cfg.Log(fmt.Sprintf("[probe] 完成：%d/%d 个节点测速成功", ok, len(outcomes)))
 	return outcomes
 }
 
-// runOneProbe 完成单个节点：起独立内核 → 就绪 → 真实握手 → 真实下载 → 回收。
+// runOneProbe 完成单个节点：起独立内核 → 就绪 → 真实握手 → 回收。
 // 任何失败路径都会通过 defer 保证 Stop() 内核并删除独立子目录。
-func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot int, remaining *atomic.Int64) ProbeOutcome {
+func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot int) ProbeOutcome {
 	out := ProbeOutcome{NodeID: node.ID, Stage: "start"}
 
-	// 单节点总超时覆盖启动 / 握手 / 下载全部阶段。
+	// 单节点总超时覆盖启动与握手。
 	nodeCtx, cancel := context.WithTimeout(ctx, cfg.PerNodeTimeout)
 	defer cancel()
 
@@ -307,10 +257,6 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 	mixedPort := cfg.MixedPort + slot
 	apiPort := cfg.APIPort + slot
 
-	if err := nodeCtx.Err(); err != nil {
-		out.Err = err
-		return out
-	}
 	if err := nodeCtx.Err(); err != nil {
 		out.Err = err
 		return out
@@ -388,8 +334,9 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 		return out
 	}
 
-	// 3) 真实握手：请求经该独立 mixed 端口穿过 mihomo 的 openvpn 出站，
-	//    反复 GET 直到 generate_204 首次返回 2xx/3xx，记录耗时。
+	// 3) 真实连通性：请求经该独立 mixed 端口穿过 mihomo 的 openvpn 出站，
+	//    反复 GET 直到 generate_204 首次返回 2xx/3xx，记录耗时。这就是这一栏
+	//    要的「延迟」——它包含握手和一次真实往返，不做下载测速。
 	out.Stage = "handshake"
 	hsMS, err := probeHandshake(nodeCtx, mixedPort, readyAt)
 	if err != nil {
@@ -397,66 +344,10 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 		return out
 	}
 	out.HandshakeMS = hsMS
-
-	if err := nodeCtx.Err(); err != nil {
-		out.Err = err
-		return out
-	}
-
-	// 4) 全局预算：原子预留本次下载字节；接近 / 达到 TotalBytes 后停止后续下载。
-	out.Stage = "download"
-	if !reserveProbeBytes(remaining, int64(cfg.BytesPerNode)) {
-		out.Err = errProbeBudget
-		cfg.Log(fmt.Sprintf("[probe] %s 预算用尽，跳过下载（已完成握手 %dms）", node.ID, hsMS))
-		return out
-	}
-
-	// 5) 真实下载：probeThroughput 必须收满 BytesPerNode 字节才算成功。
-	//    它无 ctx 参数，只能用 client.Timeout 间接服从单节点剩余时间；若取消发生
-	//    在下载中途，用 goroutine + select 让本节点及时退出，残留请求由 Timeout 收尾。
-	dlTimeout := cfg.PerNodeTimeout
-	if d, ok := nodeCtx.Deadline(); ok {
-		dlTimeout = time.Until(d)
-	}
-	if dlTimeout <= 0 {
-		out.Err = errors.New("单节点超时，未开始下载")
-		return out
-	}
-	type dlResult struct {
-		bps int64
-		got int64
-		err error
-	}
-	// The window is the node's remaining budget, capped: measuring for 4s gives
-	// a sustained rate, and a relay that cannot deliver 64KB in that window is
-	// too slow to be worth ranking.
-	window := probeDownloadWindow
-	if dlTimeout < window {
-		window = dlTimeout
-	}
-	dlCh := make(chan dlResult, 1)
-	go func() {
-		bps, got, err := probeDownload(mixedPort, cfg.BytesPerNode, window, probeMinSampleBytes)
-		dlCh <- dlResult{bps: bps, got: got, err: err}
-	}()
-	select {
-	case <-nodeCtx.Done():
-		out.Err = nodeCtx.Err()
-		return out
-	case r := <-dlCh:
-		if r.err != nil {
-			out.Err = fmt.Errorf("下载测速失败: %w", r.err)
-			return out
-		}
-		// A partial transfer still yields a real rate; Bytes records what was
-		// actually received so the number is never a fabricated full download.
-		out.Bytes = r.got
-		out.Bps = r.bps
-		out.Stage = "ok"
-		out.Err = nil
-		cfg.Log(fmt.Sprintf("[probe] %s 完成：握手 %dms · %s（%d 字节）", node.ID, hsMS, formatProbeBps(r.bps), r.got))
-		return out
-	}
+	out.Stage = "ok"
+	out.Err = nil
+	cfg.Log(fmt.Sprintf("[probe] %s 连通：%dms", node.ID, hsMS))
+	return out
 }
 
 // probeHandshake 是 warmupOpenVPN 的无全局状态等价实现：所有 HTTP 都经该节点
@@ -517,8 +408,8 @@ func probeHandshake(ctx context.Context, mixedPort int, readyAt time.Time) (int6
 //     7890 等端口或与本节点端口冲突。
 //
 // 代理链（proxies / proxy-groups / rules）保持不动，由 Render 负责保证
-// generate_204 与 speed.cloudflare.com 的流量经该 OpenVPN 出站转发（如
-// MATCH,<openvpn>），否则测到的不是该节点。
+// generate_204 的流量经该 OpenVPN 出站转发（如 MATCH,<openvpn>），否则测到的
+// 不是该节点。
 func rewriteProbePorts(yamlBytes []byte, mixedPort, apiPort int) []byte {
 	lines := strings.Split(string(yamlBytes), "\n")
 	seenMixed, seenAPI, seenBind := false, false, false
@@ -568,296 +459,4 @@ func topLevelYAMLKey(ln string) string {
 		return ""
 	}
 	return strings.TrimSpace(t[:idx])
-}
-
-// reserveProbeBytes 原子地从剩余预算里预留 want 字节；不足则返回 false。
-// 并发 worker 共享同一预算，CAS 保证累计下载不越过 TotalBytes。
-func reserveProbeBytes(remaining *atomic.Int64, want int64) bool {
-	for {
-		cur := remaining.Load()
-		if cur < want {
-			return false
-		}
-		if remaining.CompareAndSwap(cur, cur-want) {
-			return true
-		}
-	}
-}
-
-// Summary 给 UI 一行展示用：成功显示握手耗时 + 真实下载速率，失败显示阶段与原因。
-func (o ProbeOutcome) Summary() string {
-	if errors.Is(o.Err, errProbeBudget) {
-		return "未测速：总流量预算已用尽"
-	}
-	if o.Err != nil {
-		switch o.Stage {
-		case "start":
-			return "启动失败：" + o.Err.Error()
-		case "handshake":
-			return "握手失败：" + o.Err.Error()
-		case "download":
-			return "测速失败：" + o.Err.Error()
-		default:
-			return "失败：" + o.Err.Error()
-		}
-	}
-	if o.Stage == "ok" {
-		return fmt.Sprintf("握手 %.1fs · %s", float64(o.HandshakeMS)/1000, formatProbeBps(o.Bps))
-	}
-	if o.HandshakeMS > 0 {
-		return fmt.Sprintf("握手 %.1fs · 未测速", float64(o.HandshakeMS)/1000)
-	}
-	return "无结果"
-}
-
-func formatProbeBps(bps int64) string {
-	switch {
-	case bps >= 1<<20:
-		return fmt.Sprintf("%.1f MB/s", float64(bps)/(1<<20))
-	case bps >= 1<<10:
-		return fmt.Sprintf("%.0f KB/s", float64(bps)/(1<<10))
-	case bps > 0:
-		return fmt.Sprintf("%d B/s", bps)
-	default:
-		return "0 B/s"
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Reachability pass: every relay is dialled through a throwaway core (the same
-// base + dialer-proxy chain the latency test uses) and asked for Google's
-// connectivity endpoint (generate_204). The bytes really travel through the
-// relay, so an answer is proof that the relay can reach the open internet and a
-// timeout is proof it cannot right now — which is what the picker's red rows
-// and the auto-selection skip are built on.
-//
-// It is deliberately NOT a green light: reaching Google needs no OpenVPN
-// handshake on the relay side, so this pass only ever marks relays unreachable.
-// 延迟测试 (the handshake + download sweep) remains the test that proves a
-// relay can carry traffic.
-// ---------------------------------------------------------------------------
-
-const (
-	// probeReachURL is the connectivity check the reachability pass asks for.
-	// Plain HTTP on purpose, like the handshake probe: a 204 with no body is
-	// the cheapest possible proof that bytes came back through the relay.
-	probeReachURL = "http://www.gstatic.com/generate_204"
-	// probeReachAttempt bounds one request. A relay that has to be dialled
-	// through a carrier tunnel spends its first request on the cold start, so
-	// the pass retries once inside the same budget.
-	probeReachAttempt = 6 * time.Second
-	// probeReachPerNode bounds one relay end to end (core start included).
-	probeReachPerNode = 16 * time.Second
-	// probeReachMixedPort / probeReachAPIPort are the reachability pass's own
-	// port range, well clear of the handshake sweep's (47890+slot / 49090+slot):
-	// the two passes use the same probe goroutine but must never share a
-	// listening port if a queued test starts while a stop is still unwinding.
-	probeReachMixedPort = defaultProbeMixedPort + 30
-	probeReachAPIPort   = defaultProbeAPIPort + 30
-	// probeReachConcurrency is how many isolated cores the pass runs at once.
-	// Eight, not the handshake sweep's ten: every slot here is a whole extra
-	// mihomo process, and this pass runs right after a refresh while the user
-	// is still looking at the list. 16s per relay over 8 slots keeps a
-	// hundred-relay pool under three and a half minutes.
-	probeReachConcurrency = 8
-	// probeReachBudget caps a whole pass, so a stuck core cannot keep the
-	// picker in 检查中 forever. It is generous on purpose: the pass is
-	// cancelled with the window, and a pool this size finishes well inside it.
-	probeReachBudget = 5 * time.Minute
-)
-
-// runReachPass dials probeReachURL through every node's relay and returns the
-// ids that did not get an answer. nodes must already be ordered best-first; the
-// pass stops pulling work once ctx is cancelled, so a refresh that is
-// superseded by the next one does not keep starting cores.
-func runReachPass(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) map[string]bool {
-	cfg, cleanup := normalizeProbeConfig(cfg)
-	defer cleanup()
-	dead := map[string]bool{}
-	if len(nodes) == 0 || cfg.Render == nil || cfg.CoreBin == "" {
-		return dead
-	}
-	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
-		cfg.Log("[reach] 创建隔离 WorkDir 失败: " + err.Error())
-		return dead
-	}
-	conc := probeReachConcurrency
-	if conc > len(nodes) {
-		conc = len(nodes)
-	}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	done := new(atomic.Int64)
-	jobs := make(chan int)
-	if cfg.Progress != nil {
-		cfg.Progress(0, len(nodes), "")
-	}
-	for slot := 0; slot < conc; slot++ {
-		wg.Add(1)
-		go func(slot int) {
-			defer wg.Done()
-			for idx := range jobs {
-				ok := reachOneNode(ctx, cfg, nodes[idx], idx, slot)
-				// An unfinished node is only evidence when the pass itself was
-				// not cut short: a cancelled pass (window closing) must not
-				// paint the relays it never reached red.
-				if !ok && ctx.Err() == nil {
-					mu.Lock()
-					dead[nodes[idx].ID] = true
-					mu.Unlock()
-				}
-				n := done.Add(1)
-				if cfg.Progress != nil {
-					cfg.Progress(int(n), len(nodes), nodes[idx].ID)
-				}
-			}
-		}(slot)
-	}
-feed:
-	for i := range nodes {
-		select {
-		case <-ctx.Done():
-			break feed
-		case jobs <- i:
-		}
-	}
-	close(jobs)
-	wg.Wait()
-	cfg.Log(fmt.Sprintf("[reach] 连通性检查完成：%d 个节点中 %d 个无法访问 Google", done.Load(), len(dead)))
-	return dead
-}
-
-// reachOneNode starts an isolated core for one relay and asks it for
-// generate_204. It mirrors runOneProbe's isolation contract: own sub-directory,
-// own ports per slot, never tied to the live session, always stopped here.
-func reachOneNode(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot int) bool {
-	nodeCtx, cancel := context.WithTimeout(ctx, probeReachPerNode)
-	defer cancel()
-	subdir := filepath.Join(cfg.WorkDir, fmt.Sprintf("reach-%d-%d", slot, idx))
-	mixedPort := cfg.MixedPort + slot
-	apiPort := cfg.APIPort + slot
-	if err := os.MkdirAll(subdir, 0o755); err != nil {
-		return false
-	}
-	defer func() { _ = os.RemoveAll(subdir) }()
-	yamlBytes, err := cfg.Render(node.ID)
-	if err != nil {
-		return false
-	}
-	yamlBytes = rewriteProbePorts(yamlBytes, mixedPort, apiPort)
-	c, err := core.New(core.Config{
-		BinaryPath: cfg.CoreBin,
-		WorkDir:    subdir,
-		MixedPort:  mixedPort,
-		APIPort:    apiPort,
-	})
-	if err != nil {
-		return false
-	}
-	defer func() { _ = c.Stop() }()
-	if err := c.WriteConfig(yamlBytes); err != nil {
-		return false
-	}
-	if err := c.Start(); err != nil {
-		return false
-	}
-	if err := c.WaitReady(nodeCtx); err != nil {
-		return false
-	}
-	return reachThroughProxy(nodeCtx, mixedPort)
-}
-
-// reachThroughProxy is the request the pass is built on: get a 2xx/3xx from
-// Google's generate_204 through the relay, retrying once because the relay's
-// own handshake usually eats the first attempt.
-func reachThroughProxy(ctx context.Context, mixedPort int) bool {
-	proxyURL, err := url.Parse("http://127.0.0.1:" + strconv.Itoa(mixedPort))
-	if err != nil {
-		return false
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		if ctx.Err() != nil {
-			return false
-		}
-		client := &http.Client{
-			Timeout: probeReachAttempt,
-			Transport: &http.Transport{
-				Proxy:             http.ProxyURL(proxyURL),
-				DisableKeepAlives: true,
-			},
-		}
-		resp, err := client.Get(probeReachURL)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-				return true
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-	return false
-}
-
-// probeDownload measures the relay's real downlink over a TIME window instead of
-// a fixed byte count. A 48 KiB sample finishes in ~40 ms on a 1 MB/s relay, so
-// the number was the TCP slow-start burst, not the sustained rate — the list
-// promised 1.2 MB/s while the session measured 0.5 MB/s on the same class of
-// relay. Reading for a fixed window (capped by bytes) reports what the relay
-// actually sustains, and still fits the per-node budget.
-//
-// A partial transfer is accepted once it clears minBytes: a VPN Gate home router
-// routinely drops the connection after a few hundred KB, and that measurement is
-// still real.
-func probeDownload(mixedPort int, maxBytes int, maxDuration time.Duration, minBytes int64) (bps, got int64, err error) {
-	client := &http.Client{
-		// One stall must not eat the whole node budget.
-		Timeout: maxDuration + 3*time.Second,
-		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
-			DisableKeepAlives: true,
-		},
-	}
-	resp, err := client.Get(fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", maxBytes))
-	if err != nil {
-		return 0, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	start := time.Now()
-	buf := make([]byte, 32<<10)
-	var readErr error
-	for {
-		if time.Since(start) >= maxDuration {
-			break
-		}
-		n, rerr := resp.Body.Read(buf)
-		got += int64(n)
-		if got >= int64(maxBytes) {
-			break
-		}
-		if rerr != nil {
-			readErr = rerr
-			break
-		}
-	}
-	elapsed := time.Since(start).Seconds()
-	if elapsed > 0 && got > 0 {
-		bps = int64(float64(got) / elapsed)
-	}
-	if got >= minBytes {
-		// Enough bytes over enough time to trust the rate; a truncated tail is
-		// the relay's own problem, not a reason to discard the measurement.
-		return bps, got, nil
-	}
-	if readErr != nil {
-		return bps, got, fmt.Errorf("传输中断于 %d 字节: %w", got, readErr)
-	}
-	return bps, got, fmt.Errorf("仅收到 %d 字节（低于 %d 的采样下限）", got, minBytes)
 }

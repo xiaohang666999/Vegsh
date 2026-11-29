@@ -106,19 +106,16 @@ type vpnGateNode struct {
 	// (vpngate-speeds.json), not the API's self-reported speed. It only ranks
 	// candidates; it never excludes one.
 	MeasuredBps int64 `json:"-"`
-	// ProbeState / ProbeMS come from the MANUAL OpenVPN handshake test only:
-	// "" = 未检测, "ok" = real handshake + download passed, "fail" = failed.
-	// Session-local on purpose: a pool refresh resets every row to 未检测.
+	// ProbeState / ProbeMS come from the MANUAL ping test only:
+	// "" = 未检测, "ok" = one real generate_204 round trip through the relay
+	// (ProbeMS is its latency), "fail" = it did not answer. No throughput is
+	// measured. Session-local on purpose: a pool refresh resets every row to
+	// 未检测.
 	ProbeState string `json:"-"`
 	ProbeMS    int64  `json:"-"`
-	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时 / 下载中断).
+	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时).
 	// A bare 「失败」 left the user unable to tell a dead relay from a slow one.
 	ProbeErr string `json:"-"`
-	// Unreachable marks a relay this client's connectivity pass could not get
-	// a generate_204 back from. It is session-local (the next refresh measures
-	// again) and only ever used to paint the row red and to rank auto
-	// selection; the handshake test still decides whether a relay is usable.
-	Unreachable bool `json:"-"`
 }
 
 func (n vpnGateNode) endpoint() string { return net.JoinHostPort(n.IP, strconv.Itoa(n.Port)) }
@@ -1242,12 +1239,6 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 		addAll(abroad)
 	default:
 		addAll(valid)
-	}
-	// Auto selection skips the relays our connectivity pass could not reach to
-	// Google: they are only worth a retry after every answering relay. A pinned
-	// relay is exempt — an explicit choice is never reordered by a probe.
-	if pinNode == nil {
-		ordered = vpnReachOrder(ordered)
 	}
 	ordered = freshVPNGateNodes(ordered)
 	// Failure memory must never empty the country the user picked. Six relays

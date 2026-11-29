@@ -74,49 +74,39 @@ func TestCandidatesWithoutRegion(t *testing.T) {
 	}
 }
 
-// The connectivity pass may only demote a relay, never drop it: auto selection
-// has to prefer a relay that answered Google, but a pinned relay is the user's
-// explicit choice and must stay where they put it.
-func TestCandidatesSkipUnreachable(t *testing.T) {
+// A refresh is a pure list fetch: nothing about the pool may be demoted or
+// dropped. Every valid relay reaches auto selection, and a pin stays first.
+func TestCandidatesKeepEveryRelay(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("WARP_CLIENT_HOME", dir)
 
 	nodes := []vpnGateNode{
-		{IP: "1.1.1.1", Port: 443, CountryShort: "US", Profile: "p", Unreachable: true},
+		{IP: "1.1.1.1", Port: 443, CountryShort: "US", Profile: "p", ProbeState: "fail"},
 		{IP: "2.2.2.2", Port: 443, CountryShort: "US", Profile: "p"},
-		{IP: "3.3.3.3", Port: 443, CountryShort: "US", Profile: "p", Unreachable: true},
-		{IP: "4.4.4.4", Port: 443, CountryShort: "JP", Profile: "p"},
 	}
-
-	got := vpnReachOrder(nodes)
-	if len(got) != len(nodes) {
-		t.Fatalf("reach order dropped relays: %d of %d", len(got), len(nodes))
-	}
-	for i, n := range got[:2] {
-		if n.Unreachable {
-			t.Fatalf("position %d is an unreachable relay (%s); answering ones must come first", i, n.IP)
-		}
-	}
-	if !got[2].Unreachable || !got[3].Unreachable {
-		t.Fatalf("unreachable relays = %s/%s, want the tail", got[2].IP, got[3].IP)
-	}
-
-	// Auto selection must land on an answering relay.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	sel := vpnGateCandidates(ctx, nodes, "US", "", 24)
-	if len(sel) == 0 {
-		t.Fatal("no candidates")
+
+	got := vpnGateCandidates(ctx, nodes, "US", "", 24)
+	if len(got) != len(nodes) {
+		t.Fatalf("auto selection dropped relays: %d of %d", len(got), len(nodes))
 	}
-	if sel[0].Unreachable {
-		t.Fatalf("auto selection picked unreachable %s", sel[0].IP)
+	for _, n := range nodes {
+		found := false
+		for _, g := range got {
+			if g.id() == n.id() {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("relay %s missing from the candidate list", n.IP)
+		}
 	}
 
-	// A pin is exempt: the user's choice is not reordered by a probe. The pin
-	// is addressed by the node's own id, the way the picker stores it.
+	// A pin is still the user's explicit choice and leads the list.
 	pin := nodes[0].id()
 	pinned := vpnGateCandidates(ctx, nodes, "US", pin, 24)
 	if len(pinned) == 0 || pinned[0].id() != pin {
-		t.Fatalf("pinned unreachable relay was reordered: %+v", pinned)
+		t.Fatalf("pinned relay was reordered: %+v", pinned)
 	}
 }

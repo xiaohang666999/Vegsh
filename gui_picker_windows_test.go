@@ -99,32 +99,23 @@ func TestVPNGatePickerTree(t *testing.T) {
 	}
 }
 
-// A relay the connectivity pass could not reach keeps its slot number (the
-// picker must stay addressable) but sinks below every relay that answered, and
-// the country row says how many are affected.
-func TestVPNGateUnreachableRanksLast(t *testing.T) {
-	nodes := []vpnGateNode{
-		{CountryShort: "JP", CountryLong: "Japan", IP: "198.51.100.1", Port: 443, Proto: "tcp", Profile: "x", Class: "residential", PingMS: 10},
-		{CountryShort: "JP", CountryLong: "Japan", IP: "198.51.100.2", Port: 443, Proto: "tcp", Profile: "x", Class: "datacenter", PingMS: 20},
-		{CountryShort: "JP", CountryLong: "Japan", IP: "198.51.100.3", Port: 443, Proto: "tcp", Profile: "x", Class: "unknown", PingMS: 30},
+// A pinged relay shows 类型 · 延迟, a relay that did not answer shows 超时, and
+// nothing shows a throughput number any more: the ping pass measures one Google
+// round trip, not a download.
+func TestVPNGatePingLabel(t *testing.T) {
+	ok := vpnGateNode{CountryShort: "JP", Class: "residential", ProbeState: "ok", ProbeMS: 87}
+	if got := vpnNodeLatencyLabel(ok); got != trf("%s·%dms", ok.classTag(), 87) {
+		t.Fatalf("ok label = %q, want type + ms only", got)
 	}
-	u := &natUI{m: &natModel{set: clientSettings{Theme: themeLight}}}
-	u.m.vpnNodes = nodes
-	u.m.vpnCountries = vpnGateCountries(nodes)
-	// The fastest relay is the dead one: ordering must not hand it to auto.
-	u.m.vpnUnreachable = map[string]bool{nodes[0].id(): true}
-
-	got := u.vpnNodesIn("JP")
-	if len(got) != 3 {
-		t.Fatalf("rows = %d, want 3 (a dead relay is demoted, never dropped)", len(got))
+	failed := vpnGateNode{CountryShort: "JP", Class: "residential", ProbeState: "fail", MeasuredBps: 4096}
+	if got := vpnNodeLatencyLabel(failed); got != tr("超时") {
+		t.Fatalf("failed label = %q, want 超时", got)
 	}
-	if got[0].IP == nodes[0].IP {
-		t.Fatalf("unreachable relay still ranks first: %+v", got[0])
+	untested := vpnGateNode{CountryShort: "JP"}
+	if got := vpnNodeLatencyLabel(untested); got != tr("未检测") {
+		t.Fatalf("untested label = %q, want 未检测", got)
 	}
-	if !got[2].Unreachable || got[2].IP != nodes[0].IP {
-		t.Fatalf("tail = %s (unreachable=%v), want the dead relay", got[2].IP, got[2].Unreachable)
-	}
-	if sub := u.vpnCountrySub(u.m.vpnCountries[0]); !strings.Contains(sub, trf("%d", 1)) || !strings.Contains(sub, tr("无法连通")) {
-		t.Fatalf("country sub = %q, want it to mention the unreachable relay", sub)
+	if strings.Contains(vpnNodeLatencyLabel(ok), "s") && strings.Contains(vpnNodeLatencyLabel(ok), "/s") {
+		t.Fatalf("label still carries a throughput unit: %q", vpnNodeLatencyLabel(ok))
 	}
 }
