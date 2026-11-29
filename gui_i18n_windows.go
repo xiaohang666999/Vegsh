@@ -458,6 +458,15 @@ var enStrings = map[string]string{
 	"已关闭：连接后不守护，数据面失效需手动重连": "Off: no guardian after connect; a dead data plane needs a manual reconnect",
 	"已开启数据面守护：下次连接后将持续探测并自动修复": "Data-plane guardian on: the next session is probed and auto-repaired",
 	"已关闭数据面守护：下次连接后将不再守护，数据面失效需手动重连": "Data-plane guardian off: the next session runs unattended; a dead data plane needs a manual reconnect",
+	// The guardian's 1s google ping verdicts, and the auto-reconnect lines.
+	"连接google服务器失败":              "Google server connection failed",
+	"google连接已恢复":               "Google connection restored",
+	"切换节点：断开当前连接并重连…":         "Switching node: dropping the connection and reconnecting…",
+	"切换协议：断开当前连接并重连…":         "Switching protocol: dropping the connection and reconnecting…",
+	"延迟测试完成：自动重新连接…":           "Latency test done: reconnecting…",
+	"VPN Gate 节点已刷新：自动重新连接…":     "VPN Gate list refreshed: reconnecting…",
+	"正在经 WARP 获取节点…":            "Fetching the node list through WARP…",
+	"WARP 获取失败，回退直连获取…":         "WARP fetch failed; falling back to a direct fetch…",
 }
 
 // trfKeys holds the parameterised strings. fmt verbs are part of the key, so
@@ -487,6 +496,7 @@ var enFormats = map[string]string{
 	"VPN Gate 节点获取失败：%s":                "VPN Gate fetch failed: %s",
 	"VPN Gate 节点刷新失败：%s（沿用缓存列表）":        "VPN Gate refresh failed: %s (using cached list)",
 	"%d 行日志已复制到剪贴板":                     "%d log lines copied to clipboard",
+	"延迟测试完成：切换至延迟最低的节点 %s 并重连…": "Latency test done: switching to the lowest-latency node %s and reconnecting…",
 }
 
 // tr translates a UI string. Chinese is the source language, so zh needs no

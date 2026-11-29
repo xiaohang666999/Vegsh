@@ -606,6 +606,12 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 				found.exit, found.colo = exitRegion(t), exitColo(t)
 			}
 			emit(found)
+			// Live feed for the GUI's latency test: each verified endpoint is
+			// handed over the moment it is found so the node list can grow
+			// while the scan is still running.
+			if opts.onFound != nil {
+				opts.onFound(cachedEndpointFromResult(r))
+			}
 		}
 		if r.durable {
 			atomic.AddInt32(&goodCount, 1)

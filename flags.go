@@ -163,6 +163,12 @@ type options struct {
 	// stdout/stderr for the log panel. Never a flag.
 	coreLog io.Writer
 
+	// onFound, set by the GUI's latency test, receives each verified endpoint
+	// the moment phase 2 finds it, so the node list can grow live while the
+	// scan runs instead of appearing all at once when it finishes. Called
+	// from the scan's worker goroutines; never a flag.
+	onFound func(cachedEndpoint)
+
 	// outerAutoPicked records that a chained connect picked the outer
 	// endpoint itself (as opposed to a -through the user asked for), so the
 	// fresh-scan retry knows it may re-pick it. Never a flag.

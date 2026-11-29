@@ -396,6 +396,25 @@ func doScan(ctx context.Context, opts options) ([]cachedEndpoint, protoRun, erro
 	return projectCacheEndpoints(ph), run, nil
 }
 
+// cachedEndpointFromResult projects one scan result into the cacheable record
+// connect consumes. Shared by the batch projection and the GUI's live per-endpoint
+// feed so both describe an endpoint identically.
+func cachedEndpointFromResult(r endpointResult) cachedEndpoint {
+	return cachedEndpoint{
+		Endpoint:  r.endpoint,
+		IP:        r.ip.String(),
+		Country:   exitRegion(r.exit),
+		Colo:      exitColo(r.exit),
+		NodeCity:  r.exit.coloCity,
+		NodeISO:   r.exit.coloISO,
+		EpPingMS:  r.epPing.Milliseconds(),
+		TunPingMS: r.tunPing.Milliseconds(),
+		Loss:      r.loss,
+		Speed:     r.speed,
+		Working:   r.ok,
+	}
+}
+
 // projectCacheEndpoints projects a finished scan into the cacheable records
 // connect consumes, best endpoint first — the order connect tries them in.
 // Shared by the connect pipeline's internal scan and the standalone scan
@@ -404,19 +423,7 @@ func projectCacheEndpoints(ph phaseResult) []cachedEndpoint {
 	working := workingSorted(ph.results)
 	out := make([]cachedEndpoint, 0, len(working))
 	for _, r := range working {
-		out = append(out, cachedEndpoint{
-			Endpoint:  r.endpoint,
-			IP:        r.ip.String(),
-			Country:   exitRegion(r.exit),
-			Colo:      exitColo(r.exit),
-			NodeCity:  r.exit.coloCity,
-			NodeISO:   r.exit.coloISO,
-			EpPingMS:  r.epPing.Milliseconds(),
-			TunPingMS: r.tunPing.Milliseconds(),
-			Loss:      r.loss,
-			Speed:     r.speed,
-			Working:   r.ok,
-		})
+		out = append(out, cachedEndpointFromResult(r))
 	}
 	return out
 }

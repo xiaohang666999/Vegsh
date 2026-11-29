@@ -524,6 +524,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	cw.MouseWheel().Attach(func(x, y int, b walk.MouseButton) { u.onWheel(x, y, b) })
 
 	go u.statusLoop()
+	go u.googleGuardLoop()
 	go u.shareLoop()
 	go u.spinLoop()
 	go u.guardLogLoop()
@@ -842,11 +843,156 @@ func (u *natUI) guardLogLoop() {
 			if txt == "" {
 				continue
 			}
+			// The guardian's two verdicts are shown exactly as specified:
+			// the outage is a yellow warning, the recovery an info line, and
+			// neither carries the 守护： prefix other guard lines get.
+			if txt == "连接google服务器失败" || txt == "google连接已恢复" {
+				warn := txt == "连接google服务器失败"
+				u.sync(func() {
+					if warn {
+						u.addLogFull(txt, 1, false)
+					} else {
+						u.addLog(txt, false)
+					}
+					u.invalidate()
+				})
+				continue
+			}
 			bad := strings.Contains(txt, "失败") || strings.Contains(txt, "断开") ||
 				strings.Contains(txt, "无法") || strings.Contains(txt, "结束会话")
 			u.sync(func() { u.addLog("守护："+txt, bad) })
 		}
 	}
+}
+
+// googleGuardLoop is the GUI side of "数据面守护": every second the data plane
+// is pinged at https://google.com/generate_204 through the mixed port. A
+// reachable probe says nothing — the log stays clean. More than two consecutive
+// failures announce the outage once ("连接google服务器失败", a yellow warning)
+// and start the auto-repair; the first success after that announces
+// "google连接已恢复" as an info line.
+//
+// Only the process that OWNS the session's health claim speaks and repairs:
+// when the detached guard owns it, that process pings and reports (its lines
+// reach this panel through guardLogLoop) and this loop stays out of the way —
+// one pinger, one reporter, never two.
+func (u *natUI) googleGuardLoop() {
+	var fails int
+	var warned bool
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-u.ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !u.m.set.AutoRepair {
+			// The switch off means no guardian at all — no pings, no warnings.
+			fails, warned = 0, false
+			continue
+		}
+		st, err := loadState()
+		if err != nil || !st.Connected || st.MixedPort <= 0 {
+			fails, warned = 0, false
+			continue
+		}
+		if !claimHealthOwner(os.Getpid()) {
+			fails, warned = 0, false
+			continue
+		}
+		res := checkDataPlane(st.MixedPort, st.Family)
+		verdict := judgeHealth(fails, res.OK)
+		fails = verdict.fails
+		if res.OK {
+			// A reachable ping is the normal state and says nothing at all;
+			// only the end of an announced outage gets a line.
+			if warned {
+				warned = false
+				u.sync(func() {
+					u.addLog(tr("google连接已恢复"), false)
+					u.invalidate()
+				})
+			}
+			continue
+		}
+		if !verdict.repair {
+			// Below the limit one missed ping is indistinguishable from a
+			// blip — stay quiet and keep counting.
+			continue
+		}
+		// More than two consecutive failures: the data plane is down.
+		// Announce it once (a yellow warning), then repair.
+		if !warned {
+			warned = true
+			u.sync(func() {
+				u.addLogFull(tr("连接google服务器失败"), 1, false)
+				u.invalidate()
+			})
+		}
+		// Repair duty: never while a connect/disconnect/switch is in flight
+		// (those own the state), and only once at a time per process.
+		if !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
+			u.startAutoRepair(st)
+		}
+	}
+}
+
+// startAutoRepair rebuilds a session whose data plane stopped carrying
+// traffic: a VPN Gate session swaps relays first (the churny half), anything
+// else moves to another cached endpoint — and when the cache is stale as a
+// whole, rescans before admitting defeat. The caller has already claimed
+// u.repairing; the goroutine releases it.
+func (u *natUI) startAutoRepair(st clientState) {
+	go func(st clientState) {
+		defer u.repairing.Store(false)
+		logf := func(s string) {
+			u.sync(func() { u.addLog(s, false) })
+		}
+		var (
+			newState clientState
+			ok       bool
+		)
+		if st.OpenVPNMode {
+			// Relay first: a VPN Gate node churns far faster than the
+			// WARP underlay, and rotating the underlay would silently
+			// drop the exit the user chose.
+			newState, ok = repairOpenVPNOnce(u.ctx, st, logf)
+		} else {
+			opts := optionsFromState(st)
+			tried := map[string]bool{}
+			newState, ok = repairOnce(u.ctx, opts, st.Endpoint, tried, logf)
+			if !ok {
+				// Every cached candidate failed too: the cache is
+				// stale as a whole. One fresh scan, then admit defeat.
+				logf("缓存端点全部失活，重新扫描…")
+				opts.scanNow = true
+				newState, ok = repairOnce(u.ctx, opts, st.Endpoint, tried, logf)
+			}
+		}
+		if ok {
+			u.sync(func() {
+				u.stateEpoch.Add(1)
+				u.m.status = newState
+				u.m.connected = true
+				u.addLog("已自动恢复：新端点 "+newState.Endpoint, false)
+				u.invalidate()
+			})
+			return
+		}
+		giveUp(logf)
+		u.sync(func() {
+			u.stateEpoch.Add(1)
+			u.m.connected = false
+			u.m.connecting = false
+			u.m.working = false
+			if st2, lerr := loadState(); lerr == nil {
+				u.m.status = st2
+			}
+			u.addLog("隧道已断开：代理已恢复、核心已停止。请重新点击连接", true)
+			u.invalidate()
+		})
+	}(st)
 }
 
 func (u *natUI) statusLoop() {
@@ -869,13 +1015,6 @@ func (u *natUI) statusLoop() {
 	var blocker string
 	localTick := 0
 	var lip, lcc, lcity string
-	// Consecutive failed tunnel probes. An endpoint DPI tears down
-	// mid-session leaves a Connected light over a dark tunnel — the exact
-	// "shows connected but every page fails" state this client must never
-	// show. Three misses in a row (≥6s, and each probe already waits 8s on
-	// a hanging tunnel) is death; one slow answer must not trip it.
-	tunnelFails := 0
-	const tunnelFailLimit = 3
 	for {
 		select {
 		case <-u.ctx.Done():
@@ -912,8 +1051,10 @@ func (u *natUI) statusLoop() {
 				}
 				colo, city = "", ""
 			}
+			// The geo probe feeds the status tiles only. Whether the session
+			// is alive — and what to do about it when it is not — belongs to
+			// googleGuardLoop, the "数据面守护" ping.
 			if probe, perr := fetchSessionProbe(st.MixedPort, st.Family); perr == nil {
-				tunnelFails = 0
 				if probe.ExitIP != "" {
 					exIP = probe.ExitIP
 				}
@@ -926,8 +1067,6 @@ func (u *natUI) statusLoop() {
 				if probe.NodeCity != "" {
 					city = probe.NodeCity
 				}
-			} else {
-				tunnelFails++
 			}
 			if d, err := core.ProxyDelay(st.APIPort, "WARP", "http://www.gstatic.com/generate_204"); err == nil {
 				lat = d
@@ -935,92 +1074,7 @@ func (u *natUI) statusLoop() {
 			if u2, d2, err := core.Traffic(st.APIPort); err == nil {
 				up, down = u2, d2
 			}
-			// Ownership decides who is allowed to repair, and it is decided by
-			// the claim: this GUI only gets it when nobody else holds it -
-			// which in practice means the detached guard from a CLI connect
-			// keeps the job it already has, and this window stays a watcher.
-			// Only a session with no living owner (the guard killed outright,
-			// then no process caught it) leaves the claim free for this tick.
-			// "数据面守护" is the user's switch over all of this: off means the
-			// session is left alone, and this window does not even claim it, so
-			// nobody else stands aside for a window that has opted out.
-			ownsHealth := false
-			if u.m.set.AutoRepair {
-				ownsHealth = claimHealthOwner(os.Getpid())
-			}
-
-			// Tunnel death: the state says Connected but the data plane has
-			// not answered three probes in a row. Repair it first - rotate to
-			// another cached endpoint - and only stop when nothing left can
-			// carry traffic. Disconnecting used to be the first move, which
-			// put every repair on the user as another click, and the same dead
-			// endpoint answered that click because only a failing verify ever
-			// marked it dead. Never fires while a connect/disconnect/switch is
-			// in flight: those own the state. Never fires unowned either -
-			// another process already owns repair, and doing it anyway is how
-			// two schedules end up killing each other's cores.
-			if tunnelFails >= tunnelFailLimit && ownsHealth && !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
-				tunnelFails = 0
-				openvpnSession := st.OpenVPNMode
-				u.sync(func() {
-					if openvpnSession {
-						u.addLog("数据面无响应（VPN Gate 出口失效）：正在更换出口节点…", true)
-					} else {
-						u.addLog("数据面无响应（端点已失效）：正在自动切换到备用端点…", true)
-					}
-				})
-				go func(st clientState) {
-					defer u.repairing.Store(false)
-					logf := func(s string) {
-						u.sync(func() { u.addLog(s, false) })
-					}
-					var (
-						newState clientState
-						ok       bool
-					)
-					if st.OpenVPNMode {
-						// Relay first: a VPN Gate node churns far faster than the
-						// WARP underlay, and rotating the underlay would silently
-						// drop the exit the user chose.
-						newState, ok = repairOpenVPNOnce(u.ctx, st, logf)
-					} else {
-						opts := optionsFromState(st)
-						tried := map[string]bool{}
-						newState, ok = repairOnce(u.ctx, opts, st.Endpoint, tried, logf)
-						if !ok {
-							// Every cached candidate failed too: the cache is
-							// stale as a whole. One fresh scan, then admit defeat.
-							logf("缓存端点全部失活，重新扫描…")
-							opts.scanNow = true
-							newState, ok = repairOnce(u.ctx, opts, st.Endpoint, tried, logf)
-						}
-					}
-					if ok {
-						u.sync(func() {
-							u.stateEpoch.Add(1)
-							u.m.status = newState
-							u.m.connected = true
-							u.addLog("已自动恢复：新端点 "+newState.Endpoint, false)
-							u.invalidate()
-						})
-						return
-					}
-					giveUp(logf)
-					u.sync(func() {
-						u.stateEpoch.Add(1)
-						u.m.connected = false
-						u.m.connecting = false
-						u.m.working = false
-						if st2, lerr := loadState(); lerr == nil {
-							u.m.status = st2
-						}
-						u.addLog("隧道已断开：代理已恢复、核心已停止。请重新点击连接", true)
-						u.invalidate()
-					})
-				}(st)
-			}
 		} else {
-			tunnelFails = 0
 			// Idle: the tiles show the machine itself. Latency is a direct
 			// TCP handshake; the public geo probe is throttled once it has an
 			// answer (every 15th tick ≈ 30s) but retries briskly until the
@@ -1222,13 +1276,33 @@ func (u *natUI) reloadEndpoints(force bool) {
 	proto := u.m.proto
 	outer, inner := u.m.outerProto, u.m.innerProto
 	if force {
+		if !u.rescanBusy.CompareAndSwap(false, true) {
+			u.addLog(tr("已有扫描在进行中，忽略重复点击"), false)
+			return
+		}
+		// The latency test rebuilds the list from scratch: clear it the moment
+		// the button is pressed, then stream each verified endpoint into the
+		// table live as the scan finds it.
+		u.m.endpoints = nil
+		u.addLog("重新扫描 WARP 端点（可能需要 1-2 分钟）…", false)
+		u.invalidate()
 		go func() {
-			if !u.rescanBusy.CompareAndSwap(false, true) {
-				u.sync(func() { u.addLog(tr("已有扫描在进行中，忽略重复点击"), false) })
-				return
-			}
 			defer u.rescanBusy.Store(false)
 			opts := defaultConnectOptions(proto, false, true)
+			// Live feed: one row per verified endpoint, in discovery order.
+			// The dedupe table and u.m.endpoints are only touched inside
+			// u.sync callbacks, which the GUI thread serialises.
+			seen := make(map[string]bool)
+			opts.onFound = func(ce cachedEndpoint) {
+				u.sync(func() {
+					if seen[ce.Endpoint] {
+						return
+					}
+					seen[ce.Endpoint] = true
+					u.m.endpoints = append(u.m.endpoints, ce)
+					u.invalidate()
+				})
+			}
 			if proto == protoWWarp {
 				// Mirror runConnectCmd's chain normalisation: a wwarp scan is
 				// the inner scan through an auto-picked outer endpoint, never
@@ -1257,7 +1331,6 @@ func (u *natUI) reloadEndpoints(force bool) {
 					u.addLog(fmt.Sprintf("[WARP-in-WARP] 外层端点 %s，扫描内层端点…", endpoint), false)
 				})
 			}
-			u.sync(func() { u.addLog("重新扫描 WARP 端点（可能需要 1-2 分钟）…", false) })
 			_, _, err := runCachedScan(u.ctx, opts)
 			u.sync(func() {
 				if err != nil {
@@ -1267,6 +1340,24 @@ func (u *natUI) reloadEndpoints(force bool) {
 				}
 				u.applyEndpoints(proto)
 				u.invalidate()
+				// A live session hops onto the fresh results once the whole
+				// list has landed. With 自动选择 a plain reconnect is enough —
+				// the connect re-picks the lowest-latency endpoint of the new
+				// scan; with a pinned node the pin is re-pointed at the new
+				// best first, so the reconnect lands on the test's winner.
+				if err != nil || !u.m.connected || u.m.working || u.m.connecting || len(u.m.endpoints) == 0 {
+					return
+				}
+				if u.m.pin != "" {
+					best := u.m.endpoints[0].Endpoint
+					if best != u.m.pin {
+						u.m.pin = best
+						u.mutateSettings(func(s *clientSettings) { s.Pin = best })
+					}
+					u.doSwitchMsg(trf("延迟测试完成：切换至延迟最低的节点 %s 并重连…", best))
+					return
+				}
+				u.doSwitchMsg(tr("延迟测试完成：自动重新连接…"))
 			})
 		}()
 		return
@@ -1320,6 +1411,12 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 				u.m.vpnPoolNote = ""
 				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
+				// With the OpenVPN exit running, a manual refresh is the user
+				// asking for the fresher relay pool to take effect: reconnect
+				// so the exit picks its relay from the list just fetched.
+				if forced && u.openvpnExitActive() && !u.m.working && !u.m.connecting {
+					u.doSwitchMsg(tr("VPN Gate 节点已刷新：自动重新连接…"))
+				}
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
 					u.m.vpnPoolNote = trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err))
@@ -1362,6 +1459,42 @@ func (u *natUI) loadVPNGateCacheOnly() {
 // The only latency/speed numbers shown are real OpenVPN handshake + download
 // results produced by the manual 延迟测试 button.
 func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
+	// When no WARP session is up, a throwaway WARP tunnel is the DEFAULT way
+	// to fetch the list: the networks that block vpngate.net are exactly the
+	// ones where the list matters, and there a direct attempt either hangs or
+	// comes back degraded. Direct stays as the fallback when WARP cannot fetch
+	// it either. Subscription mode keeps its own front-node route.
+	if st, lerr := loadState(); lerr != nil || !st.Connected || st.MixedPort <= 0 {
+		if u.m.set.ConnMode != "subscription" {
+			u.sync(func() {
+				u.m.vpnPoolNote = tr("正在经 WARP 获取节点…")
+				u.addLog(tr("正在经 WARP 获取节点…"), false)
+				u.invalidate()
+			})
+			nodes, werr := u.fetchVPNGatePoolViaWARP()
+			if werr == nil {
+				return nodes, "WARP 隧道", nil
+			}
+			u.sync(func() {
+				u.m.vpnPoolNote = tr("WARP 获取失败，回退直连获取…")
+				u.addLog(tr("WARP 获取失败，回退直连获取…"), false)
+				u.invalidate()
+			})
+			directErr := error(nil)
+			if raw, derr := fetchVPNGateDirect(u.ctx); derr == nil {
+				if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
+					u.classifyVPNGatePool(nodes, nil)
+					sortVPNGateNodesByLatency(nodes)
+					return nodes, "直连", nil
+				}
+				directErr = fmt.Errorf("VPN Gate 返回的列表为空")
+			} else {
+				directErr = derr
+			}
+			return nil, "", fmt.Errorf("WARP: %s；直连: %s", vpnShortErr(werr), vpnShortErr(directErr))
+		}
+	}
+
 	directErr := error(nil)
 	if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
 		if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
@@ -2110,12 +2243,28 @@ func (u *natUI) action(id string) {
 			}
 		}
 	case id == "pin:clear":
+		if m.pin == "" {
+			u.invalidate()
+			return
+		}
 		m.pin = ""
 		u.mutateSettings(func(s *clientSettings) { s.Pin = "" })
+		// Switching the endpoint selection on a live session applies it now:
+		// reconnect so the auto-pick re-runs on the current endpoint list.
+		if m.connected && !m.working && !m.connecting {
+			u.doSwitchMsg(tr("切换节点：断开当前连接并重连…"))
+		}
 		u.invalidate()
 	case strings.HasPrefix(id, "row:"):
-		m.pin = strings.TrimPrefix(id, "row:")
+		ep := strings.TrimPrefix(id, "row:")
+		changed := ep != m.pin
+		m.pin = ep
 		u.mutateSettings(func(s *clientSettings) { s.Pin = m.pin })
+		// A live session moves to the endpoint the user just picked, without
+		// making them disconnect by hand first.
+		if changed && m.connected && !m.working && !m.connecting {
+			u.doSwitchMsg(tr("切换节点：断开当前连接并重连…"))
+		}
 		u.invalidate()
 	case id == "core":
 		u.doCore()
@@ -2410,13 +2559,19 @@ func (u *natUI) doDisconnect() {
 // whole sequence; the elevated proxy daemon (when needed) makes both the
 // restore and the re-set silent — no second UAC prompt.
 func (u *natUI) doSwitch() {
+	u.doSwitchMsg(tr("切换协议：断开当前连接并重连…"))
+}
+
+// doSwitchMsg is doSwitch with a caller-chosen log line, so a node/exit switch
+// narrates what actually changed instead of always claiming a protocol switch.
+func (u *natUI) doSwitchMsg(msg string) {
 	m := u.m
 	if m.working || m.connecting {
 		return
 	}
 	m.connecting = true
 	m.working = true
-	u.addLog("切换协议：断开当前连接并重连…", false)
+	u.addLog(msg, false)
 	go func() {
 		_ = runDisconnectCmd(u.ctx, options{mixedPort: core.DefaultMixedPort})
 		u.sync(func() { u.connectAsync() })
