@@ -883,6 +883,20 @@ func clearProxyLost() {
 	}
 }
 
+// healthGuardRepairEnabled keeps legacy/CLI guards on by default while allowing
+// GUI-created guards to honor the persisted switch on every cycle.
+func healthGuardRepairEnabled(opts options, settingsAutoRepair bool) bool {
+	return !opts.noGuard && (!opts.followDataGuardSetting || settingsAutoRepair)
+}
+
+func currentHealthGuardRepairEnabled(opts options) bool {
+	settingsAutoRepair := true
+	if opts.followDataGuardSetting {
+		settingsAutoRepair = loadSettings().AutoRepair
+	}
+	return healthGuardRepairEnabled(opts, settingsAutoRepair)
+}
+
 func runHealthGuardCmd(ctx context.Context, opts options) error {
 	if opts.mixedPort <= 0 {
 		opts.mixedPort = core.DefaultMixedPort
@@ -904,7 +918,11 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 	logf := func(s string) {
 		fmt.Fprintln(os.Stderr, time.Now().Format("15:04:05")+" [guard] "+s)
 	}
-	logf(fmt.Sprintf("数据面守护已启动 (port=%d)", opts.mixedPort))
+	if currentHealthGuardRepairEnabled(opts) {
+		logf(fmt.Sprintf("数据面守护已启动 (port=%d)", opts.mixedPort))
+	} else {
+		logf(fmt.Sprintf("数据面监控已启动，自动修复关闭 (port=%d)", opts.mixedPort))
+	}
 
 	var fails int
 	// googleDown tracks the one warned outage currently in flight: the failure
@@ -941,10 +959,11 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			logf("会话已结束，退出守护")
 			return nil
 		}
+		repairEnabled := currentHealthGuardRepairEnabled(opts)
 		// TUN mode routes without the WinINET proxy, a -no-proxy session never
 		// had us set it, and a blocked proxy write left it as-is: in all three
 		// the host proxy is not our signal, so only read it when we did set it.
-		if !st.TUN && !st.NoProxy && st.ProxyWarn == "" && !core.SystemProxyEnabledAt(st.MixedPort) {
+		if repairEnabled && !st.TUN && !st.NoProxy && st.ProxyWarn == "" && !core.SystemProxyEnabledAt(st.MixedPort) {
 			// Another client (v2rayN and friends rewrite WinINET on their own
 			// timer) took the host proxy. Exiting here used to be silent, so the
 			// window kept showing "已连接" while every browser went out directly —
@@ -974,8 +993,9 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			return nil
 		}
 		res := checkDataPlane(st.MixedPort, st.Family)
-		if verdict := judgeHealth(fails, res.OK); !verdict.repair {
-			fails = verdict.fails
+		verdict := judgeHealth(fails, res.OK)
+		fails = verdict.fails
+		if !verdict.repair {
 			if res.OK {
 				psiphonRestarts = 0
 				psiphonUnderlayFails = 0
@@ -997,6 +1017,11 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 		if !googleDown {
 			googleDown = true
 			logf("[warn] 连接google服务器失败")
+		}
+		// Reload immediately before the first state-changing repair attempt: a
+		// switch-off during the HTTP probe should still leave this cycle read-only.
+		if !currentHealthGuardRepairEnabled(opts) {
+			continue
 		}
 		// An OpenVPN session is repaired by rotating the VPN Gate relay, not by
 		// rotating the underlay: the relay is the part that churns, and a bare
@@ -1127,6 +1152,7 @@ func runHealthGuard(args []string) int {
 	fs.SetOutput(os.Stderr)
 	mixedPort := fs.Int("mixed-port", core.DefaultMixedPort, "local proxy port to probe")
 	apiPort := fs.Int("api-port", core.DefaultAPIPort, "core controller port")
+	followDataGuardSetting := fs.Bool("follow-data-guard", false, "follow the saved GUI automatic-repair switch")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1144,7 +1170,11 @@ func runHealthGuard(args []string) int {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	opts := options{mixedPort: *mixedPort, apiPort: *apiPort}
+	opts := options{
+		mixedPort:              *mixedPort,
+		apiPort:                *apiPort,
+		followDataGuardSetting: *followDataGuardSetting,
+	}
 	if err := runHealthGuardCmd(ctx, opts); err != nil {
 		fmt.Fprintln(os.Stderr, "guard: "+err.Error())
 		return 1
@@ -1153,8 +1183,8 @@ func runHealthGuard(args []string) int {
 }
 
 // ensureSessionGuard makes sure a connected session has exactly one watcher.
-// It is safe to call from anywhere that observes a session - a connect, a
-// status run, a GUI poll - because ownership is decided once, by the claim:
+// It is safe to call from anywhere that observes a session - a connect or a
+// status run - because ownership is decided once, by the claim:
 //
 //	already owned by a living process  -> do nothing
 //	nobody owns it                     -> spawn a guard, which claims it
@@ -1163,22 +1193,22 @@ func runHealthGuard(args []string) int {
 // That last case is why a killed guard is not the end of monitoring: the next
 // process to look at the session replaces it. Nothing polls the guard from
 // outside, and nothing needs to.
-func ensureSessionGuard(st clientState) {
+func ensureSessionGuard(st clientState, followDataGuardSetting bool) {
 	// A Psiphon session is watched too, but by a Psiphon-aware guard: the guard
 	// reads the state every cycle and repairs a Psiphon session by restarting
 	// Psiphon, never by rotating the WARP underlay (see psiphon_health.go).
 	if _, alive := currentHealthOwner(); alive {
 		return
 	}
-	spawnHealthGuard(st)
+	spawnHealthGuard(st, followDataGuardSetting)
 }
 
 // spawnHealthGuard starts a detached guard for a session this process is about
 // to leave behind (a CLI connect returns while the core keeps serving). It is
 // launched hidden and never waited on: its lifetime belongs to the session, not
-// to this process. Whether its work is wanted is settled by the claim, decided
-// by the guard itself on startup.
-func spawnHealthGuard(st clientState) {
+// to this process. GUI-created guards can follow the persisted guardian switch
+// so disabling automatic repair takes effect without stopping connectivity checks.
+func spawnHealthGuard(st clientState, followDataGuardSetting bool) {
 	exe, err := os.Executable()
 	if err != nil {
 		return
@@ -1187,9 +1217,11 @@ func spawnHealthGuard(st clientState) {
 	if port <= 0 {
 		port = core.DefaultMixedPort
 	}
-	cmd := exec.Command(exe, "guard",
-		"--mixed-port", strconv.Itoa(port),
-		"--api-port", strconv.Itoa(st.APIPort))
+	args := []string{"guard", "--mixed-port", strconv.Itoa(port), "--api-port", strconv.Itoa(st.APIPort)}
+	if followDataGuardSetting {
+		args = append(args, "--follow-data-guard")
+	}
+	cmd := exec.Command(exe, args...)
 	hideGuard(cmd)
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, errPal.warn("health guard not started: "+err.Error()))

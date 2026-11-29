@@ -83,15 +83,14 @@ type clientSettings struct {
 	// OpenVPN is the V2 egress switch: a VPN Gate relay dialled from inside the
 	// base protocol. Mutually exclusive with Psiphon — both replace the final
 	// exit, and a session can only land in one place.
-	OpenVPN    bool `json:"openvpn"`
-	// AutoRepair is the settings page's "数据面守护" switch: the background
-	// health guard that watches a live session's data plane and repairs it
-	// (rotates the endpoint, restarts Psiphon, swaps a VPN Gate relay) when it
-	// stops carrying traffic. Off means the session runs unattended — nothing
-	// probes it and nothing rebuilds it if it breaks. Defaults to true, and a
-	// settings.json written before this switch was exposed loads as true
-	// because the default struct value is not overwritten by a missing JSON
-	// key. Grouped on the settings page with AvailabilityCheck.
+	OpenVPN bool `json:"openvpn"`
+	// AutoRepair is the settings page's "数据面守护" switch: it controls whether
+	// a live session may be repaired (rotate the endpoint, restart Psiphon, or
+	// swap a VPN Gate relay) after its data plane fails. The GUI still probes
+	// google once per second while connected when this is off, but leaves repair
+	// to the user. Defaults to true, and a settings.json written before this
+	// switch was exposed loads as true because the default struct value is not
+	// overwritten by a missing JSON key. Grouped on the settings page with AvailabilityCheck.
 	AutoRepair bool `json:"auto_repair"`
 	// PsiphonRegion is the preferred Psiphon exit country (ISO alpha-2, upper
 	// case). Empty means "automatic" — Psiphon picks the region itself.
@@ -610,12 +609,13 @@ func (s clientSettings) apply(o *options) {
 	o.proxyMode = s.ProxyMode
 	o.domainDirect = s.domainDirectList()
 	o.domainProxy = s.domainProxyList()
-	// The "数据面守护" switch, inverted: AutoRepair on means the background
-	// health guard watches and repairs a live session; off (noGuard true)
-	// leaves it unattended. Every CLI path leaves noGuard at its zero value
-	// (guard on), which is exactly the behaviour those paths had before the
-	// switch was exposed.
+	// The "数据面守护" switch, inverted: AutoRepair on enables automatic
+	// recovery; off (noGuard true) prevents repair. The GUI's status loop keeps
+	// probing google either way, and a detached GUI guard follows this setting
+	// during a live session. CLI paths leave both fields at their zero values,
+	// preserving their default auto-repair behavior.
 	o.noGuard = !s.AutoRepair
+	o.followDataGuardSetting = true
 	// The connect-time availability gate is the settings page's switch,
 	// inverted: every CLI path leaves skipAvailabilityCheck at its zero value
 	// (gate on), which is exactly the behaviour those paths had before the

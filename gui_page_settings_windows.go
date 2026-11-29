@@ -242,14 +242,13 @@ func (u *natUI) paintSetConnection(c *walk.Canvas, x, y, w float64) {
 	}
 	u.rowToggle(c, x, familyY+54, w, "set:availability", tr("连接时验证节点可用性"),
 		availSub, s.AvailabilityCheck, true)
-	// The data-plane guardian: the background health guard that probes a live
-	// session and repairs it when the data plane stops carrying traffic. Grouped
-	// with the availability gate because both are about whether the tunnel is
-	// actually carrying traffic. Off leaves the session unattended. It is a
-	// runtime concern, so the live session is unaffected until the next connect.
-	guardSub := tr("连接后持续探测数据面，失效时自动修复")
+	// The data-plane guardian: the background health guard may repair a live
+	// session when the data plane stops carrying traffic. Connectivity probes
+	// continue once a second even when repair is off. Grouped with the
+	// availability gate because both concern whether the tunnel carries traffic.
+	guardSub := tr("连接后每秒探测数据面，失效时自动修复")
 	if !s.AutoRepair {
-		guardSub = tr("已关闭：连接后不守护，数据面失效需手动重连")
+		guardSub = tr("已关闭：仍每秒检测 Google 连通性，不自动修复，失效需手动重连")
 	}
 	u.rowToggle(c, x, familyY+106, w, "set:dataguard", tr("数据面守护"),
 		guardSub, s.AutoRepair, true)
@@ -800,4 +799,3 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 		tr("本程序只在你自己的设备上配置一条加密隧道，不提供、不代理任何服务器资源；程序按「现状」提供，不对可用性、速度或适用性作任何承诺。"),
 		u.f.f8, th.dim)
 }
-

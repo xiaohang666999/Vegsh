@@ -44,6 +44,12 @@ func (u *natUI) paintNodes(c *walk.Canvas) {
 	u.paintModeTable(c, x, tableY, w, tableH, sub)
 }
 
+// endpointTestBusy locks endpoint-changing controls while either the WARP sweep
+// or subscription delay pass is measuring the choices shown on this page.
+func (u *natUI) endpointTestBusy() bool {
+	return u.rescanBusy.Load() || u.subDelayBusy.Load()
+}
+
 // paintModeTopBar shares the page-head row: search on the left of the group,
 // then the latency test, then (subscription only) the blue add button.
 func (u *natUI) paintModeTopBar(c *walk.Canvas, x, w float64, sub bool) {
@@ -61,8 +67,12 @@ func (u *natUI) paintModeTopBar(c *walk.Canvas, x, w float64, sub bool) {
 	if sub {
 		delayID = "subdelay"
 	}
-	u.button(c, dx, yy, delayW, h, delayID, tr("延迟测试"), false,
-		!u.subDelayBusy.Load() && !u.m.working && !u.m.connecting)
+	delayLabel := tr("延迟测试")
+	if u.endpointTestBusy() {
+		delayLabel = tr("测试中…")
+	}
+	u.button(c, dx, yy, delayW, h, delayID, delayLabel, false,
+		!u.endpointTestBusy() && !u.m.working && !u.m.connecting)
 	sx := dx - 8 - searchW
 	u.inputBox(c, sx, yy, searchW, h, "nodesearch", u.m.nodeSearch, tr("搜索节点 / 国家 / IP"))
 	if u.m.nodeSearch != "" {
@@ -124,8 +134,9 @@ func (u *natUI) paintModeConnCard(c *walk.Canvas, x, y, w, h float64, sub bool) 
 
 	bx, by, bw, bh := x+16, y+34, w-32, 56.0
 	box := u.r(bx, by, bw, bh)
+	locked := u.endpointTestBusy()
 	u.fillRound(c, th.input, box, ctrlRadius)
-	if u.m.hover == "drop:connmode" {
+	if u.m.hover == "drop:connmode" && !locked {
 		u.strokeRound(c, th.accentLine, box, ctrlRadius)
 	} else {
 		u.strokeRound(c, th.line, box, ctrlRadius)
@@ -146,7 +157,9 @@ func (u *natUI) paintModeConnCard(c *walk.Canvas, x, y, w, h float64, sub bool) 
 	u.txt(c, tx, by+9, bw-(tx-bx)-40, 20, title, u.f.f10b, th.text)
 	u.txt(c, tx, by+30, bw-(tx-bx)-40, 16, subtitle, u.f.f8, th.dim)
 	u.icon(c, "chevron", bx+bw-28, by+bh/2-6, 13, th.faint)
-	u.addSpot("drop:connmode", box, true)
+	if !locked {
+		u.addSpot("drop:connmode", box, true)
+	}
 
 	desc := tr("直连 Cloudflare WARP 隧道，支持多种隧道协议与端点选择。")
 	if sub {
@@ -162,7 +175,8 @@ func (u *natUI) paintModeConnCard(c *walk.Canvas, x, y, w, h float64, sub bool) 
 				cx = x + 16
 				cy += 34
 			}
-			u.chipAt(c, "proto:"+p, modeProtoChip(p), cx, cy, u.m.proto == p, !u.m.working && !u.m.connecting)
+			u.chipAt(c, "proto:"+p, modeProtoChip(p), cx, cy, u.m.proto == p,
+				!locked && !u.m.working && !u.m.connecting)
 			cx += cw + 6
 		}
 	}
@@ -329,9 +343,16 @@ func (u *natUI) paintModeFilterRow(c *walk.Canvas, x, y, w float64, sub bool) {
 	if sub {
 		lw := float64(u.measure(c, tr("自动选点"), u.f.f9))/u.k + 8
 		tx := sx - 14 - lw - 44
-		u.switchAt(c, "subauto", tx, y+1, u.m.set.SubAutoSelect, true)
-		u.txt(c, tx+44+8, y+5, lw, 20, tr("自动选点"), u.f.f9, th.dim)
-		u.addSpot("subauto", u.r(tx, y, 44+8+lw, 28), true)
+		canChange := !u.endpointTestBusy()
+		u.switchAt(c, "subauto", tx, y+1, u.m.set.SubAutoSelect, canChange)
+		labelColor := th.dim
+		if !canChange {
+			labelColor = th.faint
+		}
+		u.txt(c, tx+44+8, y+5, lw, 20, tr("自动选点"), u.f.f9, labelColor)
+		if canChange {
+			u.addSpot("subauto", u.r(tx, y, 44+8+lw, 28), true)
+		}
 	}
 }
 
@@ -490,7 +511,7 @@ func (u *natUI) modeRowBg(c *walk.Canvas, x, y, w, h float64, id string, active 
 	case active:
 		u.fillRound(c, th.accentSoft, row, 9)
 		u.fillRound(c, th.accent2, u.r(x+8, y+2, 3, h-4), 1.5)
-	case u.m.hover == id:
+	case u.m.hover == id && !u.endpointTestBusy():
 		u.fillRound(c, th.cardHover, row, 9)
 	}
 }
@@ -498,6 +519,10 @@ func (u *natUI) modeRowBg(c *walk.Canvas, x, y, w, h float64, id string, active 
 // modeSelectCell is the right-hand 使用中 pill or 选择 radio.
 func (u *natUI) modeSelectCell(c *walk.Canvas, x, y, w, h float64, active bool) {
 	selX := x + w - 90
+	if u.endpointTestBusy() && !(active && u.m.connected) {
+		u.textC(c, tr("测试中…"), u.f.f8, th.faint, u.r(selX, y, 74, h))
+		return
+	}
 	if active && u.m.connected {
 		pill := u.r(selX, y+(h-24)/2, 74, 24)
 		u.fillRound(c, mix(th.accent2, th.card, 0.85), pill, 12)
@@ -568,7 +593,7 @@ func (u *natUI) warpAutoRow(c *walk.Canvas, x, y, w, h float64) {
 	}
 	u.modeLatency(c, x, y, w, h, ms, false)
 	u.modeSelectCell(c, x, y, w, h, active)
-	u.addSpot("pin:clear", u.r(x+8, y+2, w-100, h-4), true)
+	u.addSpot("pin:clear", u.r(x+8, y+2, w-100, h-4), !u.endpointTestBusy())
 }
 
 func (u *natUI) warpTableRow(c *walk.Canvas, x, y, w, h float64, ce cachedEndpoint) {
@@ -598,7 +623,7 @@ func (u *natUI) warpTableRow(c *walk.Canvas, x, y, w, h float64, ce cachedEndpoi
 	}
 	u.modeLatency(c, x, y, w, h, int(ms), !ce.Working && ms == 0)
 	u.modeSelectCell(c, x, y, w, h, active)
-	u.addSpot("row:"+ce.Endpoint, u.r(x+8, y+2, w-100, h-4), true)
+	u.addSpot("row:"+ce.Endpoint, u.r(x+8, y+2, w-100, h-4), !u.endpointTestBusy())
 }
 
 func (u *natUI) subTableRow(c *walk.Canvas, x, y, w, h float64, p ProxySpec) {
@@ -638,7 +663,7 @@ func (u *natUI) subTableRow(c *walk.Canvas, x, y, w, h float64, p ProxySpec) {
 	u.txt(c, x+w*0.56, y+(h-18)/2, w*0.18-10, 18, ip, u.f.fmono, th.dim)
 	u.subLatency(c, x, y, w, h, p)
 	u.modeSelectCell(c, x, y, w, h, active)
-	u.addSpot("subpick:"+p.Name, u.r(x+8, y+2, w-100, h-4), true)
+	u.addSpot("subpick:"+p.Name, u.r(x+8, y+2, w-100, h-4), !u.endpointTestBusy())
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +696,7 @@ func (u *natUI) paintConnModePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		ry := py + pad + float64(i)*rowH
 		id := "connmode:" + it.mode
 		r := u.r(px+6, ry, aw-12, rowH)
-		if u.m.hover == id {
+		if u.m.hover == id && !u.endpointTestBusy() {
 			u.fillRound(c, th.cardHover, r, ctrlRadius)
 		}
 		is := 30.0
@@ -684,7 +709,9 @@ func (u *natUI) paintConnModePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		if u.m.set.ConnMode == it.mode {
 			u.textC(c, "✓", u.f.f10, th.accent2, u.r(px+aw-36, ry, 28, rowH))
 		}
-		u.addSpot(id, r, true)
+		if !u.endpointTestBusy() {
+			u.addSpot(id, r, true)
+		}
 	}
 }
 
@@ -820,6 +847,9 @@ func (u *natUI) autoDelayTest() {
 // /proxies/{name}/delay API. A live subscription session is reused; otherwise
 // a throwaway core on private ports is started and stopped around the test.
 func (u *natUI) testSubscriptionDelays() {
+	if u.rescanBusy.Load() {
+		return
+	}
 	if !u.subDelayBusy.CompareAndSwap(false, true) {
 		u.addLog(tr("延迟测试正在进行中"), false)
 		return
@@ -834,6 +864,7 @@ func (u *natUI) testSubscriptionDelays() {
 	if len(proxies) == 0 {
 		u.subDelayBusy.Store(false)
 		u.addLog(tr("订阅模式下还没有节点，请用上方按钮导入"), true)
+		u.invalidate()
 		return
 	}
 	// Mark every target as "测试中" so the list animates from 未检测 through a
@@ -849,7 +880,12 @@ func (u *natUI) testSubscriptionDelays() {
 	u.addLog(tr("开始延迟测试")+": "+itoa(int64(len(proxies)))+tr(" 个节点"), false)
 	u.invalidate()
 	go func() {
-		defer u.subDelayBusy.Store(false)
+		defer func() {
+			u.sync(func() {
+				u.subDelayBusy.Store(false)
+				u.invalidate()
+			})
+		}()
 		logf := func(s string) { u.sync(func() { u.addLog(s, false) }) }
 		var results map[string]int
 		var failed map[string]bool
@@ -904,6 +940,9 @@ func (u *natUI) testSubscriptionDelays() {
 // toggleSubAuto switches between manual node picking and always using the
 // lowest measured delay. The connect path reads the same flag in settings.go.
 func (u *natUI) toggleSubAuto() {
+	if u.endpointTestBusy() {
+		return
+	}
 	u.m.set.SubAutoSelect = !u.m.set.SubAutoSelect
 	if u.m.set.SubAutoSelect {
 		if best := bestMeasuredProxy(u.m.set.CustomProxies); best != "" {
@@ -1419,6 +1458,9 @@ func (u *natUI) toggleConnMode() {
 // pickSubscriptionProxy 把某个已导入的订阅节点设为当前前置节点并保存设置。
 // name 必须存在于 CustomProxies，否则仅记录一条错误日志。
 func (u *natUI) pickSubscriptionProxy(name string) {
+	if u.endpointTestBusy() {
+		return
+	}
 	found := false
 	for _, p := range u.m.set.CustomProxies {
 		if p.Name == name {

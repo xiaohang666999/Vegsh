@@ -235,15 +235,14 @@ func (u *natUI) actionSetting(id string) {
 		}
 		return
 	case "set:dataguard":
-		// The guardian is launched per session (ensureSessionGuard at connect
-		// time), so a live session keeps the guard it already has until the
-		// next connect — the log says so rather than pretending it applied at
-		// once.
+		// The detached GUI guard and this window's fallback repair path both
+		// read AutoRepair while the session is live. Probes and outage reports
+		// remain active either way.
 		toggle(func(s *clientSettings) { s.AutoRepair = !s.AutoRepair })
 		if u.m.set.AutoRepair {
-			u.addLog(tr("已开启数据面守护：下次连接后将持续探测并自动修复"), false)
+			u.addLog(tr("已开启数据面守护：持续探测并自动修复"), false)
 		} else {
-			u.addLog(tr("已关闭数据面守护：下次连接后将不再守护，数据面失效需手动重连"), false)
+			u.addLog(tr("已关闭数据面守护：仍每秒检测 Google 连通性，但不自动修复，失效需手动重连"), false)
 		}
 		return
 	}

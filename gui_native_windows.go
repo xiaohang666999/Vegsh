@@ -937,45 +937,41 @@ func (u *natUI) statusLoop() {
 				}
 				colo, city = "", ""
 			}
-			// Ownership decides who is allowed to repair and who logs the
-			// guardian's WARN/recovery lines, and it is decided by the
-			// claim: this GUI only gets it when nobody else holds it - which
-			// in practice means the detached guard from a CLI connect keeps
-			// the job it already has, and this window stays a watcher. Only
-			// a session with no living owner (the guard killed outright,
-			// then no process caught it) leaves the claim free for this
-			// tick. "数据面守护" is the user's switch over all of this: off
-			// means the session is left alone, and this window does not
-			// even claim it, so nobody else stands aside for a window that
-			// has opted out.
+			// Ownership decides who may repair and report health events. The
+			// claim keeps this GUI and a detached CLI guard from repairing the
+			// same session at once. Disabling "数据面守护" opts out of repair
+			// ownership, but does not disable the read-only google check below.
 			ownsHealth := false
 			if u.m.set.AutoRepair {
 				ownsHealth = claimHealthOwner(os.Getpid())
 			}
-			// The guardian ping, once a second: reachability of google's
-			// generate_204 through the mixed port. Success is silent; the
-			// second consecutive miss earns the one WARN; recovery earns
-			// the one info line.
-			if u.m.set.AutoRepair {
-				if res := checkDataPlane(st.MixedPort, st.Family); res.OK {
-					tunnelFails = 0
-					if googleDown {
-						googleDown = false
-						if ownsHealth {
-							u.sync(func() { u.addLogFull("守护：google连接已恢复", 0, false) })
-						}
-					}
-				} else {
-					tunnelFails++
-					if tunnelFails >= healthWarnLimit && !googleDown {
-						googleDown = true
-						if ownsHealth {
-							u.sync(func() { u.addLogFull("守护：连接google服务器失败", 1, false) })
-						}
+			// Connectivity monitoring is independent of the repair switch: probe
+			// google's generate_204 on every connected tick, including when the
+			// user has disabled automatic repair. With repair off, this window
+			// still reports outages/recovery but does not initiate repair work.
+			healthReporter := ownsHealth
+			if !u.m.set.AutoRepair {
+				owner, alive := currentHealthOwner()
+				healthReporter = !alive || owner == os.Getpid()
+			}
+			if res := checkDataPlane(st.MixedPort, st.Family); res.OK {
+				tunnelFails = 0
+				if googleDown {
+					googleDown = false
+					if healthReporter {
+						u.sync(func() { u.addLogFull("连通性：google连接已恢复", 0, false) })
 					}
 				}
 			} else {
-				tunnelFails = 0
+				if tunnelFails < tunnelFailLimit {
+					tunnelFails++
+				}
+				if tunnelFails >= healthWarnLimit && !googleDown {
+					googleDown = true
+					if healthReporter {
+						u.sync(func() { u.addLogFull("连通性：连接google服务器失败", 1, false) })
+					}
+				}
 			}
 			// The exit tiles ride on the heavier Cloudflare meta probe; it
 			// is refreshed every fifth second rather than on every guardian
@@ -1020,7 +1016,7 @@ func (u *natUI) statusLoop() {
 			// in flight: those own the state. Never fires unowned either -
 			// another process already owns repair, and doing it anyway is how
 			// two schedules end up killing each other's cores.
-			if tunnelFails >= tunnelFailLimit && ownsHealth && !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
+			if tunnelFails >= tunnelFailLimit && ownsHealth && u.m.set.AutoRepair && !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
 				tunnelFails = 0
 				openvpnSession := st.OpenVPNMode
 				u.sync(func() {
@@ -1288,6 +1284,9 @@ func (u *natUI) reloadEndpoints(force bool) {
 	proto := u.m.proto
 	outer, inner := u.m.outerProto, u.m.innerProto
 	if force {
+		if u.subDelayBusy.Load() {
+			return
+		}
 		// Claim the sweep first so a click during a running scan is ignored
 		// without wiping the list. Only once the sweep is ours does the table
 		// clear — it then fills in one live row per verified endpoint instead
@@ -1300,7 +1299,12 @@ func (u *natUI) reloadEndpoints(force bool) {
 		u.m.scanFresh = false
 		u.invalidate()
 		go func() {
-			defer u.rescanBusy.Store(false)
+			defer func() {
+				u.sync(func() {
+					u.rescanBusy.Store(false)
+					u.invalidate()
+				})
+			}()
 			opts := defaultConnectOptions(proto, false, true)
 			// Stream verified endpoints into the model one by one. The scan
 			// finishes by overwriting the list with the ranked cache read
@@ -1366,11 +1370,11 @@ func (u *natUI) reloadEndpoints(force bool) {
 }
 
 // refreshVPNGatePool reloads the VPN Gate country list for the OpenVPN region
-// dropdown. The cached list answers immediately; a stale or empty cache is
-// refreshed off-thread. The fetch tries direct HTTPS, then the live mixed port,
-// then a throwaway WARP tunnel — the last one is what makes the list work on
-// networks that block vpngate.net (and when the selected WARP endpoint died).
-// force (optional) skips the cache age check, for the popup's retry action.
+// dropdown. A fresh cache is shown as-is; a real refresh clears the old rows and
+// streams each decoded node into the picker while the remaining classification
+// and sorting work continues off-thread. A live WARP session is tried first,
+// otherwise a throwaway WARP tunnel precedes direct HTTPS. force (optional)
+// skips the cache age check, for the popup's retry action.
 func (u *natUI) refreshVPNGatePool(force ...bool) {
 	if u.m.vpnPoolBusy {
 		if len(force) > 0 && force[0] {
@@ -1382,20 +1386,35 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	forced := len(force) > 0 && force[0]
 	nodes, at := loadVPNGateCache()
 	stale := forced || len(nodes) == 0 || time.Since(at) >= vpnGateCacheTTL
-	if len(nodes) > 0 {
+	if !stale {
 		u.m.vpnNodes = nodes
 		u.m.vpnCountries = vpnGateCountries(nodes)
-	}
-	if !stale {
 		u.invalidate()
 		return
 	}
+	// Match the WARP endpoint sweep: the picker represents the in-progress
+	// refresh, not the stale cache. Each parsed node is appended below.
+	u.m.vpnNodes = nil
+	u.m.vpnCountries = nil
+	u.m.vpnScroll = 0
 	u.m.vpnPoolBusy = true
 	u.m.vpnPoolNote = tr("正在获取 VPN Gate 节点…")
 	u.addLog(tr("正在获取 VPN Gate 节点…"), false)
 	u.invalidate()
+	publishNode := func(node vpnGateNode) {
+		u.sync(func() {
+			for _, loaded := range u.m.vpnNodes {
+				if loaded.id() == node.id() {
+					return
+				}
+			}
+			u.m.vpnNodes = append(u.m.vpnNodes, node)
+			u.m.vpnCountries = vpnGateCountries(u.m.vpnNodes)
+			u.invalidate()
+		})
+	}
 	go func() {
-		fresh, route, err := u.fetchVPNGatePool()
+		fresh, route, err := u.fetchVPNGatePool(publishNode)
 		if len(fresh) > 0 {
 			saveVPNGateCache(fresh)
 		}
@@ -1425,11 +1444,13 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 					u.addLog(tr("VPN Gate 节点获取失败：节点列表为空"), true)
 				}
 			default:
-				// Keep the stale countries usable; the note is only shown when
-				// the popup has nothing else to display.
+				// If a route failed after yielding rows, keep those new partial
+				// results visible rather than restoring the cache we deliberately
+				// cleared at the start of the refresh.
 				u.m.vpnPoolNote = ""
 				if err != nil {
-					u.addLog(trf("VPN Gate 节点刷新失败：%s（沿用缓存列表）", vpnShortErr(err)), true)
+					u.addLog(trf("VPN Gate 节点刷新未完成：已保留 %d 个已加载节点；%s",
+						len(u.m.vpnNodes), vpnShortErr(err)), true)
 				}
 			}
 			u.invalidate()
@@ -1457,47 +1478,76 @@ func (u *natUI) loadVPNGateCacheOnly() {
 // It deliberately does NOT measure latency: a refresh is a pure list fetch.
 // The only latency/speed numbers shown are real OpenVPN handshake + download
 // results produced by the manual 延迟测试 button.
-func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
-	// 当用户未连接 WARP 时，vpngate 默认经 WARP 隧道获取列表：直连在本客户端
-	// 面向的网络（GFW 封锁 vpngate.net）基本不可达，先走 WARP 再回落到直连，
-	// 而不是干等一个永远回不来的直连超时。已连接 / 订阅模式保持原有顺序。
-	connected := false
-	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
-		connected = true
+func (u *natUI) fetchVPNGatePool(onNode func(vpnGateNode)) ([]vpnGateNode, string, error) {
+	mode := u.m.set.ConnMode
+	st, stateErr := loadState()
+	connected := stateErr == nil && st.Connected && st.MixedPort > 0
+	parseAndClassify := func(raw []byte, proxyClient *http.Client) []vpnGateNode {
+		nodes := parseVPNGateCSVEach(raw, onNode)
+		if len(nodes) == 0 {
+			return nil
+		}
+		u.classifyVPNGatePool(nodes, proxyClient)
+		sortVPNGateNodesByLatency(nodes)
+		return nodes
 	}
-	if u.m.set.ConnMode != "subscription" && !connected {
+
+	// When disconnected, VPN Gate is normally blocked on the networks this
+	// client targets. Keep the throwaway WARP tunnel first, then fall back to
+	// direct HTTPS.
+	if mode != "subscription" && !connected {
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("正在经 WARP 获取节点…")
 			u.addLog(tr("正在经 WARP 获取节点…"), false)
 			u.invalidate()
 		})
-		nodes, werr := u.fetchVPNGatePoolViaWARP()
-		if werr == nil && len(nodes) == 0 {
-			werr = fmt.Errorf("WARP 隧道返回的节点列表为空")
+		nodes, werr := u.fetchVPNGatePoolViaWARP(onNode)
+		if werr == nil && len(nodes) > 0 {
+			return nodes, "WARP 隧道", nil
 		}
 		if werr == nil {
-			return nodes, "WARP 隧道", nil
+			werr = fmt.Errorf("WARP 隧道返回的节点列表为空")
 		}
 		u.sync(func() {
 			u.addLog(trf("经 WARP 获取节点失败：%s，尝试直连…", vpnShortErr(werr)), false)
 		})
-		if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
-			if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-				u.classifyVPNGatePool(nodes, nil)
-				sortVPNGateNodesByLatency(nodes)
+		raw, derr := fetchVPNGateDirect(u.ctx)
+		if derr == nil {
+			nodes = parseAndClassify(raw, nil)
+			if len(nodes) > 0 {
 				return nodes, "直连", nil
 			}
-			err = fmt.Errorf("VPN Gate 返回的列表为空")
-			return nil, "", fmt.Errorf("%s；直连: %s", vpnShortErr(werr), vpnShortErr(err))
-		} else {
-			return nil, "", fmt.Errorf("%s；直连: %s", vpnShortErr(werr), vpnShortErr(err))
+			derr = fmt.Errorf("VPN Gate 返回的列表为空")
 		}
+		return nil, "", fmt.Errorf("%s；直连: %s", vpnShortErr(werr), vpnShortErr(derr))
 	}
+
+	var proxyErr error
+	// A connected WARP session is already the known-good route. Try its mixed
+	// port before touching the host's direct route; direct is only a fallback.
+	if mode != "subscription" && connected {
+		u.sync(func() {
+			u.m.vpnPoolNote = tr("正在经当前 WARP 连接获取节点…")
+			u.addLog(tr("正在经当前 WARP 连接获取节点…"), false)
+			u.invalidate()
+		})
+		raw, perr := fetchVPNGateViaProxy(u.ctx, st.MixedPort)
+		if perr == nil {
+			nodes := parseAndClassify(raw, vpnGateProxyClient(st.MixedPort, 15*time.Second))
+			if len(nodes) > 0 {
+				return nodes, "当前 WARP 连接", nil
+			}
+			perr = fmt.Errorf("VPN Gate 返回的列表为空")
+		}
+		proxyErr = perr
+		u.sync(func() {
+			u.addLog(trf("经当前 WARP 连接获取失败：%s，尝试直连…", vpnShortErr(perr)), false)
+		})
+	}
+
 	directErr := error(nil)
 	if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
-		if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-			u.classifyVPNGatePool(nodes, nil)
-			sortVPNGateNodesByLatency(nodes)
+		if nodes := parseAndClassify(raw, nil); len(nodes) > 0 {
 			return nodes, "直连", nil
 		}
 		directErr = fmt.Errorf("VPN Gate 返回的列表为空")
@@ -1505,25 +1555,21 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 		directErr = err
 	}
 
-	proxyErr := directErr
-	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
+	// Subscription mode has no WARP tunnel to fall back on, and building one
+	// here would contradict the mode. The honest fallback is the mode's own
+	// first hop: fetch through the imported node the session would use.
+	if mode == "subscription" && connected {
 		if raw, perr := fetchVPNGateViaProxy(u.ctx, st.MixedPort); perr == nil {
-			if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-				u.classifyVPNGatePool(nodes, vpnGateProxyClient(st.MixedPort, 15*time.Second))
-				sortVPNGateNodesByLatency(nodes)
+			if nodes := parseAndClassify(raw, vpnGateProxyClient(st.MixedPort, 15*time.Second)); len(nodes) > 0 {
 				return nodes, "本机代理", nil
 			}
+			proxyErr = fmt.Errorf("VPN Gate 返回的列表为空")
 		} else {
 			proxyErr = perr
 		}
 	}
 
-	// Subscription mode has no WARP tunnel to fall back on, and building one
-	// here would contradict the mode. The honest fallback is the mode's own
-	// first hop: fetch through the imported node the session would use. Without
-	// this, a network that blocks vpngate.net directly left subscription mode
-	// with no way to refresh the exit pool at all ("无法拉取节点").
-	if u.m.set.ConnMode == "subscription" {
+	if mode == "subscription" {
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("直连不可用，正在经订阅节点获取节点…")
 			u.addLog(tr("直连不可用，正在经订阅节点获取节点…"), false)
@@ -1539,25 +1585,37 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 					u.invalidate()
 				})
 			}
-			nodes, serr := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front)
-			if serr == nil {
+			nodes, serr := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front, onNode)
+			if serr == nil && len(nodes) > 0 {
 				return nodes, "订阅节点", nil
+			}
+			if serr == nil {
+				serr = fmt.Errorf("VPN Gate 返回的列表为空")
 			}
 			lastErr = serr
 		}
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有可用于抓取的订阅节点")
 		}
+		if proxyErr != nil {
+			return nil, "", fmt.Errorf("直连: %s；本机代理: %s；订阅节点: %s",
+				vpnShortErr(directErr), vpnShortErr(proxyErr), vpnShortErr(lastErr))
+		}
 		return nil, "", fmt.Errorf("%s；订阅节点: %s", vpnShortErr(directErr), vpnShortErr(lastErr))
 	}
+
 	u.sync(func() {
 		u.m.vpnPoolNote = tr("直连不可用，正在经 WARP 获取节点…")
 		u.addLog(tr("直连不可用，正在经 WARP 获取节点…"), false)
 		u.invalidate()
 	})
-	nodes, werr := u.fetchVPNGatePoolViaWARP()
+	nodes, werr := u.fetchVPNGatePoolViaWARP(onNode)
 	if werr != nil {
-		return nil, "", fmt.Errorf("%s；WARP: %s", vpnShortErr(proxyErr), vpnShortErr(werr))
+		priorErr := directErr
+		if proxyErr != nil {
+			priorErr = fmt.Errorf("当前 WARP: %s；直连: %s", vpnShortErr(proxyErr), vpnShortErr(directErr))
+		}
+		return nil, "", fmt.Errorf("%s；WARP: %s", vpnShortErr(priorErr), vpnShortErr(werr))
 	}
 	return nodes, "WARP 隧道", nil
 }
@@ -1579,7 +1637,7 @@ func (u *natUI) classifyVPNGatePool(nodes []vpnGateNode, proxyClient *http.Clien
 // actually connects with and fetches through it. The endpoint preference is the
 // user's selected endpoint first, then the last endpoint that ever worked, then
 // the cached scan — a half-dead selection costs one handshake, not the fetch.
-func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
+func (u *natUI) fetchVPNGatePoolViaWARP(onNode func(vpnGateNode)) ([]vpnGateNode, error) {
 	underlay := u.m.proto
 	if protoChained(underlay) {
 		underlay = protoAWG
@@ -1608,7 +1666,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 		// dead selection must not end the fetch: scan and try again instead.
 		quickErr := error(nil)
 		if prefer != "" || loadVPNGateUnderlay() != "" {
-			if nodes, err := fetchVPNGateNodesViaWARP(u.ctx, nil, run, prefer); err == nil {
+			if nodes, err := fetchVPNGateNodesViaWARP(u.ctx, nil, run, prefer, onNode); err == nil {
 				return nodes, nil
 			} else {
 				quickErr = err
@@ -1635,7 +1693,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 	// Bound the whole attempt: a dead peer makes every round-trip wait for its
 	// timeout, and two endpoints can hold the "正在获取" note for minutes.
 	fctx, fcancel := context.WithTimeout(u.ctx, 50*time.Second)
-	nodes, ferr := fetchVPNGateNodesViaWARP(fctx, results, run, prefer)
+	nodes, ferr := fetchVPNGateNodesViaWARP(fctx, results, run, prefer, onNode)
 	fcancel()
 	if ferr == nil {
 		return nodes, nil
@@ -1656,7 +1714,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 		fresh, _, serr := runCachedScan(u.ctx, scanOpts)
 		if serr == nil && len(fresh) > 0 {
 			rctx, rcancel := context.WithTimeout(u.ctx, 50*time.Second)
-			nodes, rerr := fetchVPNGateNodesViaWARP(rctx, fresh, run, "")
+			nodes, rerr := fetchVPNGateNodesViaWARP(rctx, fresh, run, "", onNode)
 			rcancel()
 			if rerr == nil {
 				return nodes, nil
@@ -1955,6 +2013,9 @@ func (u *natUI) action(id string) {
 			u.doConnect()
 		}
 	case strings.HasPrefix(id, "proto:"):
+		if u.endpointTestBusy() {
+			return
+		}
 		p := strings.TrimPrefix(id, "proto:")
 		m.dropOpen = ""
 		if p != m.proto {
@@ -2039,6 +2100,9 @@ func (u *natUI) action(id string) {
 		}
 	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
 		which := strings.TrimPrefix(id, "drop:")
+		if which == "connmode" && u.endpointTestBusy() {
+			return
+		}
 		if m.dropOpen == which {
 			m.dropOpen = ""
 		} else {
@@ -2085,6 +2149,9 @@ func (u *natUI) action(id string) {
 		m.dropOpen = ""
 		u.refreshSubscriptions()
 	case strings.HasPrefix(id, "connmode:"):
+		if u.endpointTestBusy() {
+			return
+		}
 		mode := strings.TrimPrefix(id, "connmode:")
 		m.dropOpen = ""
 		if mode != m.set.ConnMode && (mode == "warp" || mode == "subscription") {
@@ -2106,6 +2173,9 @@ func (u *natUI) action(id string) {
 		}
 		u.invalidate()
 	case id == "submode":
+		if u.endpointTestBusy() {
+			return
+		}
 		u.toggleConnMode()
 	case id == "subnodes":
 		// The home-page pill in subscription mode is the front-node selector:
@@ -2114,9 +2184,15 @@ func (u *natUI) action(id string) {
 	case id == "subdelay":
 		u.testSubscriptionDelays()
 	case id == "subauto":
+		if u.endpointTestBusy() {
+			return
+		}
 		m.dropOpen = ""
 		u.toggleSubAuto()
 	case strings.HasPrefix(id, "subpick:"):
+		if u.endpointTestBusy() {
+			return
+		}
 		m.dropOpen = ""
 		u.pickSubscriptionProxy(strings.TrimPrefix(id, "subpick:"))
 	case id == "subrefreshcur":
@@ -2241,6 +2317,9 @@ func (u *natUI) action(id string) {
 			}
 		}
 	case id == "pin:clear":
+		if u.endpointTestBusy() {
+			return
+		}
 		changed := m.pin != ""
 		m.pin = ""
 		u.mutateSettings(func(s *clientSettings) { s.Pin = "" })
@@ -2249,6 +2328,9 @@ func (u *natUI) action(id string) {
 		}
 		u.invalidate()
 	case strings.HasPrefix(id, "row:"):
+		if u.endpointTestBusy() {
+			return
+		}
 		pin := strings.TrimPrefix(id, "row:")
 		changed := m.pin != pin
 		m.pin = pin

@@ -307,9 +307,9 @@ func TestSettingsAvailabilityGate(t *testing.T) {
 // TestSettingsDataGuard pins the "数据面守护" switch (the AutoRepair field):
 // it ships on, survives a save/load cycle in both positions, and a
 // settings.json written before the key was exposed still loads as on. The
-// connect pipeline keys its whole background health guard off it (noGuard is
-// the inverted form), so a migration default of off would silently leave every
-// upgraded install's session unattended.
+// connect pipeline maps it to noGuard (the inverted form), which controls
+// automatic repair; the GUI's read-only connectivity probes remain active when
+// repair is disabled.
 func TestSettingsDataGuard(t *testing.T) {
 	if !defaultSettings().AutoRepair {
 		t.Fatal("default data-plane guardian = false, want true")
@@ -320,6 +320,9 @@ func TestSettingsDataGuard(t *testing.T) {
 	defaultSettings().apply(&o)
 	if o.noGuard {
 		t.Error("noGuard = true for the default settings, want false")
+	}
+	if !o.followDataGuardSetting {
+		t.Error("GUI options should follow changes to the saved guardian switch")
 	}
 
 	for _, tc := range []struct {
@@ -344,6 +347,9 @@ func TestSettingsDataGuard(t *testing.T) {
 		out.apply(&o)
 		if o.noGuard != !tc.want {
 			t.Errorf("saved %t: noGuard = %t, want %t", tc.on, o.noGuard, !tc.want)
+		}
+		if !o.followDataGuardSetting {
+			t.Errorf("saved %t: GUI guard does not follow the persisted setting", tc.on)
 		}
 	}
 

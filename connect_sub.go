@@ -154,7 +154,7 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 		}
 		stageMsg(fmt.Sprintf("[%s] 连接成功（前置 = 订阅节点，出口 = Psiphon）", label))
 		if !opts.noGuard {
-			ensureSessionGuard(state)
+			ensureSessionGuard(state, opts.followDataGuardSetting)
 		}
 		return nil
 	case opts.openvpnMode:
@@ -205,7 +205,7 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 					label, opts.openvpnNodePin, node.id()))
 			}
 			if !opts.noGuard {
-				ensureSessionGuard(state)
+				ensureSessionGuard(state, opts.followDataGuardSetting)
 			}
 			return nil
 		}
@@ -225,7 +225,7 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 	}
 	stageMsg(fmt.Sprintf("[%s] 连接成功（出口 = %s）", label, opts.activeProxy))
 	if !opts.noGuard {
-		ensureSessionGuard(state)
+		ensureSessionGuard(state, opts.followDataGuardSetting)
 	}
 	return nil
 }
