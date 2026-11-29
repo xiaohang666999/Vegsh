@@ -35,14 +35,29 @@ func (u *natUI) paintNodes(c *walk.Canvas) {
 	rowY := y + cardH + 14
 	u.paintModeFilterRow(c, x, rowY, w, sub)
 
-	tableY := rowY + 40
+	tableY := rowY + modeTableGap
+	// The table ends at the body bottom. It used to be forced to a 160px
+	// minimum, which on a short window pushed the card (and the footer inside
+	// it) past the viewport: the last rows and the 共 N 个节点 line were simply
+	// not on screen, which read as "the list did not load completely". The
+	// card now shrinks with the window instead, and the table keeps exactly
+	// the rows that fit inside it.
 	tableH := u.bodyBottom() - tableY
-	if tableH < 160 {
-		tableH = 160
+	if tableH < modeTableMinH {
+		tableH = modeTableMinH
 	}
 	u.cardPlain(c, x, tableY, w, tableH)
 	u.paintModeTable(c, x, tableY, w, tableH, sub)
 }
+
+const (
+	// modeTableGap is the space between the filter/sort row and the table card.
+	modeTableGap = 36.0
+	// modeTableMinH keeps the table usable on a very short window: below this
+	// the header + one row + the footer no longer fit, so the card stops
+	// shrinking rather than turning into a sliver that shows nothing.
+	modeTableMinH = 150.0
+)
 
 // endpointTestBusy locks endpoint-changing controls while either the WARP sweep
 // or subscription delay pass is measuring the choices shown on this page.
@@ -67,12 +82,16 @@ func (u *natUI) paintModeTopBar(c *walk.Canvas, x, w float64, sub bool) {
 	if sub {
 		delayID = "subdelay"
 	}
+	// While a test runs the same button stops it: a sweep can take a minute or
+	// two and used to have no way out except waiting. It stays enabled (the
+	// busy flag is exactly what makes it a stop button) but is locked out
+	// while a connect/disconnect is in flight, which owns the session.
 	delayLabel := tr("延迟测试")
+	delayEnabled := !u.m.working && !u.m.connecting
 	if u.endpointTestBusy() {
-		delayLabel = tr("测试中…")
+		delayLabel = tr("停止测试")
 	}
-	u.button(c, dx, yy, delayW, h, delayID, delayLabel, false,
-		!u.endpointTestBusy() && !u.m.working && !u.m.connecting)
+	u.button(c, dx, yy, delayW, h, delayID, delayLabel, false, delayEnabled)
 	sx := dx - 8 - searchW
 	u.inputBox(c, sx, yy, searchW, h, "nodesearch", u.m.nodeSearch, tr("搜索节点 / 国家 / IP"))
 	if u.m.nodeSearch != "" {
@@ -134,7 +153,9 @@ func (u *natUI) paintModeConnCard(c *walk.Canvas, x, y, w, h float64, sub bool) 
 
 	bx, by, bw, bh := x+16, y+34, w-32, 56.0
 	box := u.r(bx, by, bw, bh)
-	locked := u.endpointTestBusy()
+	// A protocol change re-renders the WARP tunnel, so a running sweep locks
+	// it. A subscription test doesn't touch it.
+	locked := u.rescanBusy.Load()
 	u.fillRound(c, th.input, box, ctrlRadius)
 	if u.m.hover == "drop:connmode" && !locked {
 		u.strokeRound(c, th.accentLine, box, ctrlRadius)
@@ -161,7 +182,7 @@ func (u *natUI) paintModeConnCard(c *walk.Canvas, x, y, w, h float64, sub bool) 
 		u.addSpot("drop:connmode", box, true)
 	}
 
-	desc := tr("直连 Cloudflare WARP 隧道，支持多种隧道协议与端点选择。")
+	desc := tr("直连 Cloudflare WARP 隧道，支持多种隧道协议与节点选择。")
 	if sub {
 		desc = tr("前置节点来自导入的订阅，可叠加 OpenVPN / Psiphon 出口链。")
 	}
@@ -323,7 +344,7 @@ func (u *natUI) paintModeFilterRow(c *walk.Canvas, x, y, w float64, sub bool) {
 	total, working, _, starred := u.modeCounts(sub)
 	allLabel := trf("全部 %d", total)
 	if !sub {
-		allLabel = trf("WARP 端点 %d", total)
+		allLabel = trf("WARP 节点 %d", total)
 	}
 	chips := []struct{ id, label string }{
 		{"all", allLabel},
@@ -343,7 +364,9 @@ func (u *natUI) paintModeFilterRow(c *walk.Canvas, x, y, w float64, sub bool) {
 	if sub {
 		lw := float64(u.measure(c, tr("自动选点"), u.f.f9))/u.k + 8
 		tx := sx - 14 - lw - 44
-		canChange := !u.endpointTestBusy()
+		// A WARP sweep doesn't measure these nodes, so only a subscription
+		// test locks the switch.
+		canChange := !u.subDelayBusy.Load()
 		u.switchAt(c, "subauto", tx, y+1, u.m.set.SubAutoSelect, canChange)
 		labelColor := th.dim
 		if !canChange {
@@ -434,7 +457,7 @@ func (u *natUI) paintModeTable(c *walk.Canvas, x, y, w, h float64, sub bool) {
 			// A live sweep emptied the list on purpose; say it is being
 			// refilled instead of claiming the cache is empty.
 			if u.rescanBusy.Load() {
-				msg = tr("正在扫描 WARP 端点…")
+				msg = tr("正在扫描 WARP 节点…")
 			} else {
 				msg = tr("缓存中暂无节点，点击「延迟测试」重新扫描")
 			}
@@ -452,6 +475,15 @@ func (u *natUI) paintModeTable(c *walk.Canvas, x, y, w, h float64, sub bool) {
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
+	// A finished sweep rewrites the list (cache order, best first). If the user
+	// had scrolled down, keeping the offset left the view parked on whatever
+	// happened to land there — a fresh scan that only verified a dozen nodes
+	// then looked like it had shown a handful of rows. A new sweep therefore
+	// starts the list at the top; wheel scrolling inside one keeps working.
+	if u.m.scanFresh && u.m.scanAt.After(u.m.lastScanResetAt) {
+		u.m.lastScanResetAt = u.m.scanAt
+		u.m.scroll = 0
+	}
 	if u.m.scroll > maxScroll {
 		u.m.scroll = maxScroll
 	}
@@ -461,22 +493,35 @@ func (u *natUI) paintModeTable(c *walk.Canvas, x, y, w, h float64, sub bool) {
 	u.m.nodeVisibleRows = maxRows
 	u.m.subVisibleRows = maxRows
 	u.m.subMaxScroll = maxScroll
+	// The rows are clipped to the band between the header and the footer, so
+	// a row can never paint over the footer (the 共 N 个节点 line) or spill out
+	// of the card: a partial row at the bottom is cut instead of covering text.
+	listTop := gridY
+	listBottom := y + h - footH - 2
 	end := u.m.scroll + maxRows
 	if end > len(rows) {
 		end = len(rows)
 	}
-	for i, r := range rows[u.m.scroll:end] {
-		ry := gridY + float64(i)*rowH
-		switch {
-		case sub:
-			u.subTableRow(c, x, ry, w, rowH, r.p)
-		case r.auto:
-			u.warpAutoRow(c, x, ry, w, rowH)
-		default:
-			u.warpTableRow(c, x, ry, w, rowH, r.ce)
+	band := u.r(x, listTop, w, listBottom-listTop)
+	spotStart := len(u.sp)
+	u.clipCanvas(c, band, func() {
+		for i, r := range rows[u.m.scroll:end] {
+			ry := gridY + float64(i)*rowH
+			switch {
+			case sub:
+				u.subTableRow(c, x, ry, w, rowH, r.p)
+			case r.auto:
+				u.warpAutoRow(c, x, ry, w, rowH)
+			default:
+				u.warpTableRow(c, x, ry, w, rowH, r.ce)
+			}
 		}
-	}
+	})
+	// The hit areas follow the paint: a row clipped at the footer must not keep
+	// its full rect, or a click below the list would land on a hidden row.
+	u.clipSpots(spotStart, band)
 	if maxScroll > 0 {
+		// The scrollbar is drawn over the table, so it uses the same picture.
 		listH := float64(maxRows) * rowH
 		thumbH := listH * float64(maxRows) / float64(len(rows))
 		if thumbH < 20 {
@@ -496,12 +541,60 @@ func (u *natUI) paintModeFooter(c *walk.Canvas, x, y, w, h float64, sub bool) {
 	u.txt(c, x+16, y+h-footH+7, 420, 18,
 		trf("共 %d 个节点 · 可用 %d · 超时 %d", total, working, timeout), u.f.f8, th.dim)
 	last := u.m.scanAt
+	stopped := u.m.scanStopped
 	if sub {
 		last = u.m.subTestAt
+		stopped = u.m.subStopped
+	}
+	// A stopped pass says so: the counts come from what was measured before
+	// the stop, and calling that "上次测试" without the qualifier reads as a
+	// complete sweep over the whole list.
+	label := tr("上次测试 ")
+	if stopped {
+		label = tr("已停止 · 上次测试 ")
 	}
 	if !last.IsZero() {
-		u.textR(c, tr("上次测试 ")+last.Format("15:04:05"), u.f.f8, th.faint, u.r(x+w-200, y+h-footH+7, 184, 18))
+		u.textR(c, label+last.Format("15:04:05"), u.f.f8, th.faint, u.r(x+w-240, y+h-footH+7, 224, 18))
+	} else if stopped {
+		u.textR(c, tr("已停止"), u.f.f8, th.faint, u.r(x+w-240, y+h-footH+7, 224, 18))
 	}
+	u.paintModeScanNote(c, x, y, w, h, sub)
+}
+
+// paintModeScanNote sits on the footer line, right of the 共 N 个节点 count: it
+// names the filter that is hiding rows. A search box or the 可用 only chip left
+// the table short of the list it had just measured, which read as "the test did
+// not load all the nodes" — the count is the pool, this line says how much of
+// it is on screen right now.
+func (u *natUI) paintModeScanNote(c *walk.Canvas, x, y, w, h float64, sub bool) {
+	const footH = 30.0
+	total, shown := u.modeRowTally(sub)
+	if total == 0 || shown == total {
+		return
+	}
+	reason := ""
+	switch {
+	case u.m.nodeSearch != "":
+		reason = trf("已按「%s」搜索", u.m.nodeSearch)
+	case !sub && u.m.nodeFilter == "working":
+		reason = tr("仅显示可用节点")
+	case !sub && u.m.nodeFilter == "starred":
+		reason = tr("仅显示已收藏节点")
+	}
+	if reason == "" {
+		return
+	}
+	u.textR(c, trf("%d / %d 个 · %s", shown, total, reason), u.f.f8, th.accent,
+		u.r(x+w-470, y+h-footH+7, 220, 18))
+}
+
+// modeRowTally counts the rows the current list holds and how many of them the
+// active filter/search keeps, for the footer note above.
+func (u *natUI) modeRowTally(sub bool) (total, shown int) {
+	if sub {
+		return len(u.m.set.CustomProxies), len(u.subscriptionRows())
+	}
+	return len(u.m.endpoints), len(u.visibleNodeRows())
 }
 
 // modeRowBg paints the active / hover backing and the active left bar.
@@ -511,15 +604,25 @@ func (u *natUI) modeRowBg(c *walk.Canvas, x, y, w, h float64, id string, active 
 	case active:
 		u.fillRound(c, th.accentSoft, row, 9)
 		u.fillRound(c, th.accent2, u.r(x+8, y+2, 3, h-4), 1.5)
-	case u.m.hover == id && !u.endpointTestBusy():
+	case u.m.hover == id && !u.modeRowLocked(id):
 		u.fillRound(c, th.cardHover, row, 9)
 	}
 }
 
+// modeRowLocked reports whether a row's hover/pick affordance is inert: a WARP
+// sweep locks the endpoint rows, a subscription test locks the proxy rows. They
+// are separate lists, so neither test freezes the other one.
+func (u *natUI) modeRowLocked(id string) bool {
+	if strings.HasPrefix(id, "subpick:") {
+		return u.subDelayBusy.Load()
+	}
+	return u.scanPickLocked()
+}
+
 // modeSelectCell is the right-hand 使用中 pill or 选择 radio.
-func (u *natUI) modeSelectCell(c *walk.Canvas, x, y, w, h float64, active bool) {
+func (u *natUI) modeSelectCell(c *walk.Canvas, x, y, w, h float64, active bool, locked bool) {
 	selX := x + w - 90
-	if u.endpointTestBusy() && !(active && u.m.connected) {
+	if locked && !(active && u.m.connected) {
 		u.textC(c, tr("测试中…"), u.f.f8, th.faint, u.r(selX, y, 74, h))
 		return
 	}
@@ -561,7 +664,10 @@ func (u *natUI) modeLatency(c *walk.Canvas, x, y, w, h float64, ms int, timeout 
 // the measured ms, or 超时 when the node was tested and did not answer.
 func (u *natUI) subLatency(c *walk.Canvas, x, y, w, h float64, p ProxySpec) {
 	bx := x + w*0.74
-	if u.m.subTesting[p.Name] {
+	// A cancelled test must not leave a spinner turning on the rows it never
+	// measured: they fall back to 未检测 (or keep the number already measured),
+	// and the 已停止 hint in the footer says why.
+	if u.subDelayBusy.Load() && u.m.subTesting[p.Name] && !u.m.subStopped {
 		u.spinner(c, bx+8, y+h/2, 7, th.accent2)
 		u.txt(c, bx+30, y+(h-18)/2, 76, 18, tr("测试中"), u.f.f9, th.accent2)
 		return
@@ -592,8 +698,8 @@ func (u *natUI) warpAutoRow(c *walk.Canvas, x, y, w, h float64) {
 		ms = int(u.m.latency)
 	}
 	u.modeLatency(c, x, y, w, h, ms, false)
-	u.modeSelectCell(c, x, y, w, h, active)
-	u.addSpot("pin:clear", u.r(x+8, y+2, w-100, h-4), !u.endpointTestBusy())
+	u.modeSelectCell(c, x, y, w, h, active, u.scanPickLocked())
+	u.addSpot("pin:clear", u.r(x+8, y+2, w-100, h-4), !u.scanPickLocked())
 }
 
 func (u *natUI) warpTableRow(c *walk.Canvas, x, y, w, h float64, ce cachedEndpoint) {
@@ -622,8 +728,8 @@ func (u *natUI) warpTableRow(c *walk.Canvas, x, y, w, h float64, ce cachedEndpoi
 		ms = ce.EpPingMS
 	}
 	u.modeLatency(c, x, y, w, h, int(ms), !ce.Working && ms == 0)
-	u.modeSelectCell(c, x, y, w, h, active)
-	u.addSpot("row:"+ce.Endpoint, u.r(x+8, y+2, w-100, h-4), !u.endpointTestBusy())
+	u.modeSelectCell(c, x, y, w, h, active, u.scanPickLocked())
+	u.addSpot("row:"+ce.Endpoint, u.r(x+8, y+2, w-100, h-4), !u.scanPickLocked())
 }
 
 func (u *natUI) subTableRow(c *walk.Canvas, x, y, w, h float64, p ProxySpec) {
@@ -662,8 +768,8 @@ func (u *natUI) subTableRow(c *walk.Canvas, x, y, w, h float64, p ProxySpec) {
 	}
 	u.txt(c, x+w*0.56, y+(h-18)/2, w*0.18-10, 18, ip, u.f.fmono, th.dim)
 	u.subLatency(c, x, y, w, h, p)
-	u.modeSelectCell(c, x, y, w, h, active)
-	u.addSpot("subpick:"+p.Name, u.r(x+8, y+2, w-100, h-4), !u.endpointTestBusy())
+	u.modeSelectCell(c, x, y, w, h, active, u.subDelayBusy.Load())
+	u.addSpot("subpick:"+p.Name, u.r(x+8, y+2, w-100, h-4), !u.subDelayBusy.Load())
 }
 
 // ---------------------------------------------------------------------------
@@ -873,16 +979,23 @@ func (u *natUI) testSubscriptionDelays() {
 	for _, p := range proxies {
 		u.m.subTesting[p.Name] = true
 	}
+	u.m.subStopped = false
 	apiPort := 0
 	if u.m.connected && u.m.set.ConnMode == "subscription" && u.m.status.APIPort > 0 {
 		apiPort = u.m.status.APIPort
 	}
 	u.addLog(tr("开始延迟测试")+": "+itoa(int64(len(proxies)))+tr(" 个节点"), false)
 	u.invalidate()
+	// Own context so 延迟测试 can stop this pass the same way it stops a WARP
+	// sweep: the rows already measured keep their numbers, the rest go back to
+	// 未检测 instead of spinning forever.
+	testCtx, cancel := context.WithCancel(u.ctx)
+	u.subDelayCancel = cancel
 	go func() {
 		defer func() {
 			u.sync(func() {
 				u.subDelayBusy.Store(false)
+				u.subDelayCancel = nil
 				u.invalidate()
 			})
 		}()
@@ -892,18 +1005,27 @@ func (u *natUI) testSubscriptionDelays() {
 		var countries map[string]string
 		var err error
 		if apiPort > 0 {
-			results, failed = measureProxyDelays(u.ctx, apiPort, proxies, logf)
+			results, failed = measureProxyDelays(testCtx, apiPort, proxies, logf)
 			// The live core cannot take new per-node listeners, so the country
 			// pass gets its own throwaway core — best effort, never fatal.
-			countries = geoPass(u.ctx, proxies, results, logf)
+			countries = geoPass(testCtx, proxies, results, logf)
 		} else {
-			rep, rerr := runSubscriptionDelayTest(u.ctx, proxies, logf)
+			rep, rerr := runSubscriptionDelayTest(testCtx, proxies, logf)
 			results, failed, countries, err = rep.MS, rep.Failed, rep.CC, rerr
 		}
+		stopped := testCtx.Err() != nil
 		u.sync(func() {
 			u.m.subTesting = nil
-			if err != nil {
+			if stopped {
+				u.m.subStopped = true
+			}
+			if err != nil && !stopped {
 				u.addLog(tr("延迟测试失败")+": "+err.Error(), true)
+				u.invalidate()
+				return
+			}
+			if stopped && len(results) == 0 {
+				u.addLog(tr("延迟测试已停止"), false)
 				u.invalidate()
 				return
 			}
@@ -931,16 +1053,30 @@ func (u *natUI) testSubscriptionDelays() {
 			}
 			u.m.subTestAt = time.Now()
 			u.m.scroll = 0
-			u.addLog(tr("延迟测试完成")+": "+itoa(int64(ok))+"/"+itoa(int64(len(proxies)))+tr(" 个有响应"), false)
+			if stopped {
+				u.addLog(trf("延迟测试已停止：已测得 %d 个节点", ok), false)
+			} else {
+				u.addLog(tr("延迟测试完成")+": "+itoa(int64(ok))+"/"+itoa(int64(len(proxies)))+tr(" 个有响应"), false)
+			}
 			u.invalidate()
 		})
 	}()
 }
 
+// stopSubscriptionDelayTest cancels the running subscription latency pass. The
+// numbers already measured stay on their rows; the rest return to 未检测.
+func (u *natUI) stopSubscriptionDelayTest() {
+	if cancel := u.subDelayCancel; cancel != nil {
+		cancel()
+	}
+	u.m.subStopped = true
+	u.invalidate()
+}
+
 // toggleSubAuto switches between manual node picking and always using the
 // lowest measured delay. The connect path reads the same flag in settings.go.
 func (u *natUI) toggleSubAuto() {
-	if u.endpointTestBusy() {
+	if u.subDelayBusy.Load() {
 		return
 	}
 	u.m.set.SubAutoSelect = !u.m.set.SubAutoSelect
@@ -1458,7 +1594,7 @@ func (u *natUI) toggleConnMode() {
 // pickSubscriptionProxy 把某个已导入的订阅节点设为当前前置节点并保存设置。
 // name 必须存在于 CustomProxies，否则仅记录一条错误日志。
 func (u *natUI) pickSubscriptionProxy(name string) {
-	if u.endpointTestBusy() {
+	if u.subDelayBusy.Load() {
 		return
 	}
 	found := false

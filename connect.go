@@ -322,7 +322,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 	} else if _, ok := cachedScanFor(scanKeyFor(opts), scanFamilyV6()); !ok {
 		stageMsg(fmt.Sprintf("[%s] 首次使用：注册账号并扫描端点，约 1-2 分钟，请稍候…", label))
 	}
-	stageMsg(fmt.Sprintf("[%s] 扫描 WARP 端点…", label))
+	stageMsg(fmt.Sprintf("[%s] 扫描 WARP 节点…", label))
 	results, run, err := runCachedScan(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("scan failed: %w", err)

@@ -78,10 +78,10 @@ func TestVPNGatePickerTree(t *testing.T) {
 	if got := vpnNodeLatencyLabel(probed); !strings.Contains(got, "31ms") {
 		t.Fatalf("probed latency label = %q, want 31ms", got)
 	}
-	if got := vpnCountrySub(u.m.vpnCountries[0]); got != trf("%d 个 · %d 有响应", 3, 1) {
+	if got := u.vpnCountrySub(u.m.vpnCountries[0]); got != trf("%d 个 · %d 有响应", 3, 1) {
 		t.Fatalf("JP sub = %q", got)
 	}
-	if got := vpnCountrySub(u.m.vpnCountries[1]); got != trf("%d 个", 1) {
+	if got := u.vpnCountrySub(u.m.vpnCountries[1]); got != trf("%d 个", 1) {
 		t.Fatalf("US sub = %q", got)
 	}
 
@@ -96,5 +96,26 @@ func TestVPNGatePickerTree(t *testing.T) {
 	u.m.vpnExpanded = ""
 	if rows := u.vpnPopupRows(); len(rows) != 3 {
 		t.Fatalf("collapsed rows = %d, want 3", len(rows))
+	}
+}
+
+// A pinged relay shows 类型 · 延迟, a relay that did not answer shows 超时, and
+// nothing shows a throughput number any more: the ping pass measures one Google
+// round trip, not a download.
+func TestVPNGatePingLabel(t *testing.T) {
+	ok := vpnGateNode{CountryShort: "JP", Class: "residential", ProbeState: "ok", ProbeMS: 87}
+	if got := vpnNodeLatencyLabel(ok); got != trf("%s·%dms", ok.classTag(), 87) {
+		t.Fatalf("ok label = %q, want type + ms only", got)
+	}
+	failed := vpnGateNode{CountryShort: "JP", Class: "residential", ProbeState: "fail", MeasuredBps: 4096}
+	if got := vpnNodeLatencyLabel(failed); got != tr("超时") {
+		t.Fatalf("failed label = %q, want 超时", got)
+	}
+	untested := vpnGateNode{CountryShort: "JP"}
+	if got := vpnNodeLatencyLabel(untested); got != tr("未检测") {
+		t.Fatalf("untested label = %q, want 未检测", got)
+	}
+	if strings.Contains(vpnNodeLatencyLabel(ok), "s") && strings.Contains(vpnNodeLatencyLabel(ok), "/s") {
+		t.Fatalf("label still carries a throughput unit: %q", vpnNodeLatencyLabel(ok))
 	}
 }

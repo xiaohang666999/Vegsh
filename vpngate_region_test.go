@@ -73,3 +73,40 @@ func TestCandidatesWithoutRegion(t *testing.T) {
 		t.Fatalf("both countries should be present: %+v", got)
 	}
 }
+
+// A refresh is a pure list fetch: nothing about the pool may be demoted or
+// dropped. Every valid relay reaches auto selection, and a pin stays first.
+func TestCandidatesKeepEveryRelay(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WARP_CLIENT_HOME", dir)
+
+	nodes := []vpnGateNode{
+		{IP: "1.1.1.1", Port: 443, CountryShort: "US", Profile: "p", ProbeState: "fail"},
+		{IP: "2.2.2.2", Port: 443, CountryShort: "US", Profile: "p"},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	got := vpnGateCandidates(ctx, nodes, "US", "", 24)
+	if len(got) != len(nodes) {
+		t.Fatalf("auto selection dropped relays: %d of %d", len(got), len(nodes))
+	}
+	for _, n := range nodes {
+		found := false
+		for _, g := range got {
+			if g.id() == n.id() {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("relay %s missing from the candidate list", n.IP)
+		}
+	}
+
+	// A pin is still the user's explicit choice and leads the list.
+	pin := nodes[0].id()
+	pinned := vpnGateCandidates(ctx, nodes, "US", pin, 24)
+	if len(pinned) == 0 || pinned[0].id() != pin {
+		t.Fatalf("pinned relay was reordered: %+v", pinned)
+	}
+}

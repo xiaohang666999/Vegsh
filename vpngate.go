@@ -106,12 +106,14 @@ type vpnGateNode struct {
 	// (vpngate-speeds.json), not the API's self-reported speed. It only ranks
 	// candidates; it never excludes one.
 	MeasuredBps int64 `json:"-"`
-	// ProbeState / ProbeMS come from the MANUAL OpenVPN handshake test only:
-	// "" = 未检测, "ok" = real handshake + download passed, "fail" = failed.
-	// Session-local on purpose: a pool refresh resets every row to 未检测.
+	// ProbeState / ProbeMS come from the MANUAL ping test only:
+	// "" = 未检测, "ok" = one real generate_204 round trip through the relay
+	// (ProbeMS is its latency), "fail" = it did not answer. No throughput is
+	// measured. Session-local on purpose: a pool refresh resets every row to
+	// 未检测.
 	ProbeState string `json:"-"`
 	ProbeMS    int64  `json:"-"`
-	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时 / 下载中断).
+	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时).
 	// A bare 「失败」 left the user unable to tell a dead relay from a slow one.
 	ProbeErr string `json:"-"`
 }

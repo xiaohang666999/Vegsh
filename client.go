@@ -283,6 +283,64 @@ func scanCacheKey(proto string, ipv6 bool) string {
 	return "scan-" + proto + "-" + fam
 }
 
+// cancelledScanMetaKey marks a scan cache whose scan was stopped by the user.
+// The results are still written (the endpoints verified so far are real, and
+// they are what the mode page keeps showing), but the payload is reduced to
+// the verified-working rows and the marker tells every reader this is a
+// fragment: runCachedScan re-opens the full sweep instead of serving it as a
+// complete 6-hour-fresh scan to the next connect.
+func cancelledScanMetaKey(proto string, ipv6 bool) string {
+	return scanCacheKey(proto, ipv6) + "-cancelled"
+}
+
+// storeScanCache writes one scan result and clears the "stopped early" marker,
+// so a completed sweep always outranks the fragment it replaced.
+func storeScanCache(key string, cs cachedScan) error {
+	store, err := cache.Open(cache.Options{TTL: scanTTL})
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cs)
+	if err != nil {
+		return err
+	}
+	if err := store.Put(key, raw); err != nil {
+		return err
+	}
+	return store.Delete(key + "-cancelled")
+}
+
+// storeCancelledScanCache persists the verified part of a sweep the user
+// stopped. It never replaces a completed scan of the same protocol with fewer
+// rows than that scan already holds: stopping a second test must not shrink the
+// list the first one built.
+func storeCancelledScanCache(key string, cs cachedScan) error {
+	store, err := cache.Open(cache.Options{TTL: scanTTL})
+	if err != nil {
+		return err
+	}
+	if prev, ok := store.Get(key); ok {
+		// A fragment never wipes a finished sweep: the rows the earlier run
+		// verified are still valid, and a stop after one row must not leave
+		// the list with that single row.
+		var old cachedScan
+		if json.Unmarshal(prev, &old) == nil {
+			_, stopped := store.Get(key + "-cancelled")
+			if !stopped && len(old.Results) > len(cs.Results) {
+				return store.PutTTL(key+"-cancelled", []byte(cs.At.Format(time.RFC3339Nano)), scanTTL)
+			}
+		}
+	}
+	raw, err := json.Marshal(cs)
+	if err != nil {
+		return err
+	}
+	if err := store.Put(key, raw); err != nil {
+		return err
+	}
+	return store.PutTTL(key+"-cancelled", []byte(cs.At.Format(time.RFC3339Nano)), scanTTL)
+}
+
 // scanKeyFor is the cache identity of a scan: the plain protocol for ordinary
 // runs, but "wwarp" for any chained scan (-through set), because the numbers
 // mean something different there — endpoints measured from inside the outer
@@ -307,6 +365,14 @@ func runCachedScan(ctx context.Context, opts options) ([]cachedEndpoint, protoRu
 		return nil, protoRun{}, err
 	}
 	key := scanCacheKey(scanKeyFor(opts), scanFamilyV6())
+	if !opts.scanNow {
+		// A payload left behind by a stopped sweep is a fragment, not a scan:
+		// serving it as complete would hand the connect a handful of rows for
+		// the next six hours. Re-open the full sweep instead.
+		if _, stopped := store.Get(key + "-cancelled"); stopped {
+			opts.scanNow = true
+		}
+	}
 	if !opts.scanNow {
 		if raw, ok := store.Get(key); ok {
 			var cs cachedScan
@@ -339,9 +405,8 @@ func runCachedScan(ctx context.Context, opts options) ([]cachedEndpoint, protoRu
 	// The cache's Proto records the user-facing protocol the scan ran under
 	// ("wwarp" for chains) so a later read can tell the two apart.
 	cs := cachedScan{Proto: scanKeyFor(opts), IPv6: scanFamilyV6(), At: time.Now(), Results: results}
-	if raw, err := json.Marshal(cs); err == nil {
-		_ = store.Put(key, raw)
-	}
+	// A write failure is not a scan failure: the caller still gets the results.
+	_ = storeScanCache(key, cs)
 	return results, run, nil
 }
 

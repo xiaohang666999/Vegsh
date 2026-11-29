@@ -3,6 +3,7 @@
 package main
 
 import (
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -185,6 +186,50 @@ func (u *natUI) applyTheme() {
 	setDarkTitleBar(u.mw, darkNow(u.m.set))
 	u.setFrameColor()
 	u.invalidate()
+}
+
+// themeAutoPoll is how often 跟随系统 re-reads the OS preference. The registry
+// key has no change notification the GUI can subscribe to without a window
+// hook, so the window is compared against it on a slow tick: a user switching
+// Windows to dark mode sees this window follow within a second, and on any
+// explicit theme the tick costs one comparison and no repaint.
+const themeAutoPoll = 900 * time.Millisecond
+
+// followSystemTheme re-reads the system mode while the setting is 跟随系统 and
+// re-applies the palette (plus the caption band and frame colour) when it
+// changed, so the window follows Windows without a relaunch.
+func (u *natUI) followSystemTheme() {
+	if u.m.set.Theme != themeAuto {
+		return
+	}
+	dark := systemDark()
+	if (dark && th == paletteDark) || (!dark && th == paletteLight) {
+		return
+	}
+	u.applyTheme()
+	res := "浅色"
+	if dark {
+		res = "深色"
+	}
+	// Both labels go through the translator so an English UI stays English.
+	u.appendLog(tr("系统外观变化：跟随系统 → ")+tr(res), 2, false, false)
+}
+
+// themeWatchLoop keeps 跟随系统 honest for the lifetime of the window.
+func (u *natUI) themeWatchLoop() {
+	t := time.NewTicker(themeAutoPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-u.ctx.Done():
+			return
+		case <-t.C:
+		}
+		if u.m.set.Theme != themeAuto {
+			continue
+		}
+		u.sync(u.followSystemTheme)
+	}
 }
 
 // setDarkTitleBar switches the non-client area between the light and dark

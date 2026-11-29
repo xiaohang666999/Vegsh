@@ -104,8 +104,10 @@ func TestSettingsNormalize(t *testing.T) {
 	if s.TimeoutSec != 2 {
 		t.Errorf("timeout = %d, want the default", s.TimeoutSec)
 	}
-	if s.Theme != themeLight || s.Lang != langZH || s.ProxyMode != modeCustom {
-		t.Errorf("theme/lang/mode = %q/%q/%q, want light/zh/custom", s.Theme, s.Lang, s.ProxyMode)
+	// An unreadable theme falls back to 跟随系统: the app ships on the system
+	// preference, so a stale/hand-edited value must not pin it to one palette.
+	if s.Theme != themeAuto || s.Lang != langZH || s.ProxyMode != modeCustom {
+		t.Errorf("theme/lang/mode = %q/%q/%q, want auto/zh/custom", s.Theme, s.Lang, s.ProxyMode)
 	}
 	if s.CaptureMode != captureProxy || s.IPFamily != famV4 {
 		t.Errorf("capture/family = %q/%q, want proxy/v4", s.CaptureMode, s.IPFamily)
@@ -371,5 +373,29 @@ func TestSettingsDataGuard(t *testing.T) {
 	}
 	if loadSettings().AutoRepair {
 		t.Error("an explicit auto_repair:false was overwritten by the default")
+	}
+}
+
+// The shipped appearance follows the system, and a file written before the
+// setting existed must land there too instead of pinning light.
+func TestSettingsThemeFollowsSystem(t *testing.T) {
+	if got := defaultSettings().Theme; got != themeAuto {
+		t.Fatalf("default theme = %q, want %q", got, themeAuto)
+	}
+	dir := t.TempDir()
+	t.Setenv("WARP_CLIENT_HOME", dir)
+	// An older file: no theme key at all.
+	if err := os.WriteFile(filepath.Join(dir, settingsName), []byte(`{"proto": "awg"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadSettings().Theme; got != themeAuto {
+		t.Fatalf("theme from a file without the key = %q, want %q", got, themeAuto)
+	}
+	// An explicit choice still wins over the default.
+	if err := os.WriteFile(filepath.Join(dir, settingsName), []byte(`{"theme": "light"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadSettings().Theme; got != themeLight {
+		t.Fatalf("explicit light theme read back as %q", got)
 	}
 }
