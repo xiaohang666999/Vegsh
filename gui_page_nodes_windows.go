@@ -410,7 +410,13 @@ func (u *natUI) paintModeTable(c *walk.Canvas, x, y, w, h float64, sub bool) {
 		if sub && len(u.m.set.CustomProxies) == 0 {
 			msg = tr("订阅模式下还没有节点，请用「+ 添加」导入")
 		} else if !sub && len(u.m.endpoints) == 0 {
-			msg = tr("缓存中暂无节点，点击「延迟测试」重新扫描")
+			// A live sweep emptied the list on purpose; say it is being
+			// refilled instead of claiming the cache is empty.
+			if u.rescanBusy.Load() {
+				msg = tr("正在扫描 WARP 端点…")
+			} else {
+				msg = tr("缓存中暂无节点，点击「延迟测试」重新扫描")
+			}
 		}
 		u.textC(c, msg, u.f.f10, th.faint, u.r(x+16, y+h/2-12, w-32, 24))
 		u.m.nodeVisibleRows, u.m.subVisibleRows, u.m.subMaxScroll = 0, 0, 0

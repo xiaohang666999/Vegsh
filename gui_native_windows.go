@@ -842,6 +842,19 @@ func (u *natUI) guardLogLoop() {
 			if txt == "" {
 				continue
 			}
+			// The guard tags lines whose level it cares about: [warn] renders
+			// as a yellow warning and [info] as plain info; untagged lines fall
+			// back to the substring heuristic (red for failure-ish text).
+			if rest, ok := strings.CutPrefix(txt, "[warn] "); ok {
+				txt = rest
+				u.sync(func() { u.addLogFull("守护："+txt, 1, false) })
+				continue
+			}
+			if rest, ok := strings.CutPrefix(txt, "[info] "); ok {
+				txt = rest
+				u.sync(func() { u.addLogFull("守护："+txt, 0, false) })
+				continue
+			}
 			bad := strings.Contains(txt, "失败") || strings.Contains(txt, "断开") ||
 				strings.Contains(txt, "无法") || strings.Contains(txt, "结束会话")
 			u.sync(func() { u.addLog("守护："+txt, bad) })
@@ -864,7 +877,10 @@ func (u *natUI) statusLoop() {
 			_ = saveState(st)
 		}
 	}
-	t := time.NewTicker(2 * time.Second)
+	// The guardian ping runs every second, like the detached guard: one tiny
+	// HTTPS round-trip through the mixed port. A hanging ping stretches a
+	// tick instead of piling probes up (the loop is sequential).
+	t := time.NewTicker(1 * time.Second)
 	defer t.Stop()
 	var blocker string
 	localTick := 0
@@ -872,10 +888,19 @@ func (u *natUI) statusLoop() {
 	// Consecutive failed tunnel probes. An endpoint DPI tears down
 	// mid-session leaves a Connected light over a dark tunnel — the exact
 	// "shows connected but every page fails" state this client must never
-	// show. Three misses in a row (≥6s, and each probe already waits 8s on
-	// a hanging tunnel) is death; one slow answer must not trip it.
+	// show. Three misses in a row (≥3s at one ping per second) is death;
+	// one slow answer must not trip it.
 	tunnelFails := 0
 	const tunnelFailLimit = 3
+	// googleDown tracks the one warned outage currently in flight. The
+	// WARN fires once when the second consecutive ping miss lands, and the
+	// log stays silent about the outage until the data plane answers
+	// again — at which point a single recovery line closes it out. Only
+	// this window logs these lines when it owns health; otherwise the
+	// detached guard reports them and guardLogLoop mirrors its lines.
+	googleDown := false
+	probeTick := 0 // heavy Cloudflare meta probe cadence (~5s)
+	statTick := 0  // mihomo API traffic/delay cadence (~2s)
 	for {
 		select {
 		case <-u.ctx.Done():
@@ -912,41 +937,77 @@ func (u *natUI) statusLoop() {
 				}
 				colo, city = "", ""
 			}
-			if probe, perr := fetchSessionProbe(st.MixedPort, st.Family); perr == nil {
-				tunnelFails = 0
-				if probe.ExitIP != "" {
-					exIP = probe.ExitIP
-				}
-				if probe.Country != "" {
-					cc = probe.Country
-				}
-				if probe.Colo != "" {
-					colo = probe.Colo
-				}
-				if probe.NodeCity != "" {
-					city = probe.NodeCity
-				}
-			} else {
-				tunnelFails++
-			}
-			if d, err := core.ProxyDelay(st.APIPort, "WARP", "http://www.gstatic.com/generate_204"); err == nil {
-				lat = d
-			}
-			if u2, d2, err := core.Traffic(st.APIPort); err == nil {
-				up, down = u2, d2
-			}
-			// Ownership decides who is allowed to repair, and it is decided by
-			// the claim: this GUI only gets it when nobody else holds it -
-			// which in practice means the detached guard from a CLI connect
-			// keeps the job it already has, and this window stays a watcher.
-			// Only a session with no living owner (the guard killed outright,
-			// then no process caught it) leaves the claim free for this tick.
-			// "数据面守护" is the user's switch over all of this: off means the
-			// session is left alone, and this window does not even claim it, so
-			// nobody else stands aside for a window that has opted out.
+			// Ownership decides who is allowed to repair and who logs the
+			// guardian's WARN/recovery lines, and it is decided by the
+			// claim: this GUI only gets it when nobody else holds it - which
+			// in practice means the detached guard from a CLI connect keeps
+			// the job it already has, and this window stays a watcher. Only
+			// a session with no living owner (the guard killed outright,
+			// then no process caught it) leaves the claim free for this
+			// tick. "数据面守护" is the user's switch over all of this: off
+			// means the session is left alone, and this window does not
+			// even claim it, so nobody else stands aside for a window that
+			// has opted out.
 			ownsHealth := false
 			if u.m.set.AutoRepair {
 				ownsHealth = claimHealthOwner(os.Getpid())
+			}
+			// The guardian ping, once a second: reachability of google's
+			// generate_204 through the mixed port. Success is silent; the
+			// second consecutive miss earns the one WARN; recovery earns
+			// the one info line.
+			if u.m.set.AutoRepair {
+				if res := checkDataPlane(st.MixedPort, st.Family); res.OK {
+					tunnelFails = 0
+					if googleDown {
+						googleDown = false
+						if ownsHealth {
+							u.sync(func() { u.addLogFull("守护：google连接已恢复", 0, false) })
+						}
+					}
+				} else {
+					tunnelFails++
+					if tunnelFails >= healthWarnLimit && !googleDown {
+						googleDown = true
+						if ownsHealth {
+							u.sync(func() { u.addLogFull("守护：连接google服务器失败", 1, false) })
+						}
+					}
+				}
+			} else {
+				tunnelFails = 0
+			}
+			// The exit tiles ride on the heavier Cloudflare meta probe; it
+			// is refreshed every fifth second rather than on every guardian
+			// ping. Traffic/delay stay on the 2s cadence the sparkline was
+			// tuned to.
+			probeTick++
+			if probeTick >= 5 {
+				probeTick = 0
+				if probe, perr := fetchSessionProbe(st.MixedPort, st.Family); perr == nil {
+					if probe.ExitIP != "" {
+						exIP = probe.ExitIP
+					}
+					if probe.Country != "" {
+						cc = probe.Country
+					}
+					if probe.Colo != "" {
+						colo = probe.Colo
+					}
+					if probe.NodeCity != "" {
+						city = probe.NodeCity
+					}
+				}
+			}
+			statTick++
+			if statTick >= 2 {
+				statTick = 0
+				if d, err := core.ProxyDelay(st.APIPort, "WARP", "http://www.gstatic.com/generate_204"); err == nil {
+					lat = d
+				}
+				if u2, d2, err := core.Traffic(st.APIPort); err == nil {
+					up, down = u2, d2
+				}
 			}
 
 			// Tunnel death: the state says Connected but the data plane has
@@ -1021,13 +1082,18 @@ func (u *natUI) statusLoop() {
 			}
 		} else {
 			tunnelFails = 0
+			googleDown = false
+			probeTick = 0
+			statTick = 0
 			// Idle: the tiles show the machine itself. Latency is a direct
-			// TCP handshake; the public geo probe is throttled once it has an
-			// answer (every 15th tick ≈ 30s) but retries briskly until the
-			// first success, so a failed first lookup does not blank the tile
-			// for half a minute.
-			lat = directLatency()
-			interval := 15
+			// TCP handshake; the public geo probe is throttled once it has
+			// an answer (every 30th tick ≈ 30s) but retries briskly until
+			// the first success, so a failed first lookup does not blank
+			// the tile for half a minute.
+			if localTick%3 == 0 {
+				lat = directLatency()
+			}
+			interval := 30
 			if lip == "" {
 				interval = 3
 			}
@@ -1222,13 +1288,34 @@ func (u *natUI) reloadEndpoints(force bool) {
 	proto := u.m.proto
 	outer, inner := u.m.outerProto, u.m.innerProto
 	if force {
+		// Claim the sweep first so a click during a running scan is ignored
+		// without wiping the list. Only once the sweep is ours does the table
+		// clear — it then fills in one live row per verified endpoint instead
+		// of swapping a stale list for a fresh one at the end.
+		if !u.rescanBusy.CompareAndSwap(false, true) {
+			u.addLog(tr("已有扫描在进行中，忽略重复点击"), false)
+			return
+		}
+		u.m.endpoints = nil
+		u.m.scanFresh = false
+		u.invalidate()
 		go func() {
-			if !u.rescanBusy.CompareAndSwap(false, true) {
-				u.sync(func() { u.addLog(tr("已有扫描在进行中，忽略重复点击"), false) })
-				return
-			}
 			defer u.rescanBusy.Store(false)
 			opts := defaultConnectOptions(proto, false, true)
+			// Stream verified endpoints into the model one by one. The scan
+			// finishes by overwriting the list with the ranked cache read
+			// (applyEndpoints), so ordering settles at the end. onFound is a
+			// plain hook the headless paths never set.
+			opts.onFound = func(r endpointResult) {
+				if !r.ok || !r.durable {
+					return
+				}
+				ce := cachedEndpointFromResult(r)
+				u.sync(func() {
+					u.m.endpoints = append(u.m.endpoints, ce)
+					u.invalidate()
+				})
+			}
 			if proto == protoWWarp {
 				// Mirror runConnectCmd's chain normalisation: a wwarp scan is
 				// the inner scan through an auto-picked outer endpoint, never
@@ -1267,6 +1354,10 @@ func (u *natUI) reloadEndpoints(force bool) {
 				}
 				u.applyEndpoints(proto)
 				u.invalidate()
+				// 端点全部加载完毕：已连接的 WARP 会话直接落到新扫出来的
+				// 节点上。自动选择没有固定目标，重新连接一下即可（连接管
+				// 线在新缓存里取最优端点）；手动选择则连过去对应的端点。
+				u.warpAutoReconnectAfterScan(err)
 			})
 		}()
 		return
@@ -1320,6 +1411,11 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 				u.m.vpnPoolNote = ""
 				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
+				// 手动刷新成功后自动重新连接：OpenVPN 出口开着时，新的节点
+				// 池落在了最优的位置，让会话直接吃下新列表。
+				if forced && u.openvpnExitActive() && !u.m.working && !u.m.connecting {
+					u.doReconnect(tr("VPN Gate 节点列表已刷新：断开当前连接并重连…"))
+				}
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
 					u.m.vpnPoolNote = trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err))
@@ -1362,6 +1458,41 @@ func (u *natUI) loadVPNGateCacheOnly() {
 // The only latency/speed numbers shown are real OpenVPN handshake + download
 // results produced by the manual 延迟测试 button.
 func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
+	// 当用户未连接 WARP 时，vpngate 默认经 WARP 隧道获取列表：直连在本客户端
+	// 面向的网络（GFW 封锁 vpngate.net）基本不可达，先走 WARP 再回落到直连，
+	// 而不是干等一个永远回不来的直连超时。已连接 / 订阅模式保持原有顺序。
+	connected := false
+	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
+		connected = true
+	}
+	if u.m.set.ConnMode != "subscription" && !connected {
+		u.sync(func() {
+			u.m.vpnPoolNote = tr("正在经 WARP 获取节点…")
+			u.addLog(tr("正在经 WARP 获取节点…"), false)
+			u.invalidate()
+		})
+		nodes, werr := u.fetchVPNGatePoolViaWARP()
+		if werr == nil && len(nodes) == 0 {
+			werr = fmt.Errorf("WARP 隧道返回的节点列表为空")
+		}
+		if werr == nil {
+			return nodes, "WARP 隧道", nil
+		}
+		u.sync(func() {
+			u.addLog(trf("经 WARP 获取节点失败：%s，尝试直连…", vpnShortErr(werr)), false)
+		})
+		if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
+			if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
+				u.classifyVPNGatePool(nodes, nil)
+				sortVPNGateNodesByLatency(nodes)
+				return nodes, "直连", nil
+			}
+			err = fmt.Errorf("VPN Gate 返回的列表为空")
+			return nil, "", fmt.Errorf("%s；直连: %s", vpnShortErr(werr), vpnShortErr(err))
+		} else {
+			return nil, "", fmt.Errorf("%s；直连: %s", vpnShortErr(werr), vpnShortErr(err))
+		}
+	}
 	directErr := error(nil)
 	if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
 		if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
@@ -2110,12 +2241,21 @@ func (u *natUI) action(id string) {
 			}
 		}
 	case id == "pin:clear":
+		changed := m.pin != ""
 		m.pin = ""
 		u.mutateSettings(func(s *clientSettings) { s.Pin = "" })
+		if changed {
+			u.warpAutoReconnect(tr("已切换为自动选择：断开当前连接并重连…"))
+		}
 		u.invalidate()
 	case strings.HasPrefix(id, "row:"):
-		m.pin = strings.TrimPrefix(id, "row:")
+		pin := strings.TrimPrefix(id, "row:")
+		changed := m.pin != pin
+		m.pin = pin
 		u.mutateSettings(func(s *clientSettings) { s.Pin = m.pin })
+		if changed {
+			u.warpAutoReconnect(trf("已切换端点 %s：断开当前连接并重连…", pin))
+		}
 		u.invalidate()
 	case id == "core":
 		u.doCore()
@@ -2410,18 +2550,59 @@ func (u *natUI) doDisconnect() {
 // whole sequence; the elevated proxy daemon (when needed) makes both the
 // restore and the re-set silent — no second UAC prompt.
 func (u *natUI) doSwitch() {
+	u.doReconnect("切换协议：断开当前连接并重连…")
+}
+
+// doReconnect tears down the live session and brings it back with the current
+// settings. Endpoint changes (a picked WARP node, an auto-select switch, a
+// finished endpoint sweep, a refreshed VPN Gate pool) all ride this path —
+// reason is the one log line explaining why the disconnect happened. A busy
+// or missing session makes it a no-op: the new choice simply waits for the
+// next manual connect.
+func (u *natUI) doReconnect(reason string) {
 	m := u.m
 	if m.working || m.connecting {
 		return
 	}
 	m.connecting = true
 	m.working = true
-	u.addLog("切换协议：断开当前连接并重连…", false)
+	u.addLog(reason, false)
 	go func() {
 		_ = runDisconnectCmd(u.ctx, options{mixedPort: core.DefaultMixedPort})
 		u.sync(func() { u.connectAsync() })
 	}()
 	u.invalidate()
+}
+
+// warpAutoReconnect re-establishes a live WARP session after the endpoint
+// choice changed: connected WARP sessions pick up the new selection
+// immediately instead of waiting for the user to disconnect by hand. A
+// subscription session, or one with nothing live, is skipped.
+func (u *natUI) warpAutoReconnect(reason string) {
+	m := u.m
+	if m.set.ConnMode == "subscription" {
+		return
+	}
+	if !m.connected || m.working || m.connecting {
+		return
+	}
+	u.doReconnect(reason)
+}
+
+// warpAutoReconnectAfterScan runs once the endpoint sweep has fully landed
+// and the cache has been re-applied: a live WARP session is moved onto the
+// fresh pool without waiting for a manual disconnect. A pinned selection is
+// dialled by the normal connect path; an auto selection just reconnects and
+// lets the connect pick the best of the new scan.
+func (u *natUI) warpAutoReconnectAfterScan(scanErr error) {
+	if scanErr != nil {
+		return
+	}
+	if u.m.pin == "" {
+		u.warpAutoReconnect(tr("延迟测试完成：重新连接…"))
+		return
+	}
+	u.warpAutoReconnect(trf("延迟测试完成：重新连接到 %s…", u.m.pin))
 }
 
 func (u *natUI) doCore() {
