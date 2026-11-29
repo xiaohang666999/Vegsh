@@ -683,30 +683,55 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 	}
 	var fresh []vpnGateNode
 	var err error
-	raw, derr := fetchVPNGateDirect(ctx)
-	if derr == nil {
-		fresh = parseVPNGateCSV(raw)
-		if len(fresh) > 0 {
-			// Classify before the latency probe so the connect ordering knows
-			// which relays are residential. Enrichment failure is non-fatal.
-			enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
-			cancel()
-		} else {
+	fetchDirect := func() {
+		raw, derr := fetchVPNGateDirect(ctx)
+		if derr == nil {
+			fresh = parseVPNGateCSV(raw)
+			if len(fresh) > 0 {
+				// Classify before the latency probe so the connect ordering
+				// knows which relays are residential. Enrichment failure is
+				// non-fatal.
+				enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
+				cancel()
+				return
+			}
 			derr = fmt.Errorf("VPN Gate 节点列表为空")
 		}
-	}
-	if len(fresh) == 0 {
 		err = derr
-		if len(results) > 0 {
+	}
+	fetchViaWARP := func() bool {
+		if len(results) == 0 {
+			return false
+		}
+		stageMsg("VPN Gate 经 WARP 底座获取节点列表…")
+		wn, werr := fetchVPNGateNodesViaWARP(ctx, results, run, loadVPNGateUnderlay())
+		if werr == nil && len(wn) > 0 {
+			fresh = wn
+			return true
+		}
+		if werr != nil {
+			err = werr
+		}
+		return false
+	}
+	// When no WARP session is up, vpngate defaults to the WARP route: on the
+	// networks this client targets the API is unreachable directly, so the
+	// throwaway tunnel is the primary path, with direct as the fallback. A
+	// live session keeps direct first (it is cheap and usually answers).
+	connected := false
+	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
+		connected = true
+	}
+	if connected {
+		fetchDirect()
+		if len(fresh) == 0 && len(results) > 0 {
 			stageMsg("VPN Gate 直连不可用，经 WARP 底座获取节点列表…")
-			var wn []vpnGateNode
-			wn, werr := fetchVPNGateNodesViaWARP(ctx, results, run, loadVPNGateUnderlay())
-			if werr == nil && len(wn) > 0 {
-				fresh = wn
-			} else if werr != nil {
-				err = werr
-			}
+			fetchViaWARP()
+		}
+	} else {
+		if !fetchViaWARP() {
+			fetchDirect()
 		}
 	}
 	if len(fresh) == 0 {

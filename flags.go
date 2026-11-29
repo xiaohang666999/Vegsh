@@ -115,6 +115,11 @@ type options struct {
 	// endpoints are found. Set by the connect path (the user is waiting, and a
 	// connect needs one endpoint); 0 for a plain `scan`, which measures all.
 	earlyStop int
+	// onFound, when set, fires once per verified-OK endpoint as the scan
+	// discovers it. Only the native GUI's rescan sets it: the mode page lists
+	// matches live instead of waiting for the whole sweep. Headless callers
+	// leave it nil and see no difference.
+	onFound func(endpointResult)
 
 	// Psiphon exit mode (V1): run an external Psiphon executable that exposes a
 	// localhost SOCKS5 proxy; vegsh routes mihomo's egress through it.

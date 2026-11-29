@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xhwarp/warp-client/internal/core"
@@ -35,12 +38,23 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	// healthInterval spaces the checks: shorter than a page load, long enough
-	// that an idle session costs nothing measurable.
-	healthInterval = 10 * time.Second
+	// healthInterval spaces the checks: one ping per second, as the settings
+	// page's guardian contract promises. A hanging probe stretches that into a
+	// check every healthProbeTimeout+1s instead - the loop stays sequential so
+	// a dead tunnel never piles probes up.
+	healthInterval = 1 * time.Second
+	// healthProbeTimeout bounds one ping to https://google.com/generate_204.
+	// generate_204 is a ~200-byte answer; anything past 3 seconds is a dead
+	// data plane, not a slow one.
+	healthProbeTimeout = 3 * time.Second
+	// healthWarnLimit is how many consecutive failures the log tolerates
+	// silently: the second miss in a row is the point where a slow answer
+	// stops looking like a blip and starts looking like an outage, so the
+	// WARN fires exactly then - once per outage.
+	healthWarnLimit = 2
 	// healthFailLimit consecutive failures before the endpoint counts as dead.
-	// One failure can be a busy core or a transient timeout; several spread
-	// over half a minute cannot.
+	// One failure can be a busy core or a transient timeout; several within
+	// seconds cannot.
 	healthFailLimit = 3
 	// healthOwnerFile holds the pid of whoever currently owns this session's
 	// health check and repair. Exactly one owner at a time, enforced by O_EXCL
@@ -188,10 +202,61 @@ func judgeHealth(fails int, ok bool) healthVerdict {
 	return healthVerdict{fails: 0, repair: true}
 }
 
+// dataPlanePingURL is the single liveness check the guardian runs: one tiny
+// HTTPS round-trip through the local mixed port, once a second. It exercises
+// DNS + TCP + TLS + HTTP inside the tunnel in one go, which is the only kind
+// of evidence that separates a live data plane from a torn-down endpoint
+// whose handshake still succeeds.
+const dataPlanePingURL = "https://google.com/generate_204"
+
+// healthProbeClients caches one client per mixed port: the guard pings every
+// second, and a fresh Transport per ping leaked a connection pool plus its
+// reader goroutines each time.
+var (
+	healthProbeMu      sync.Mutex
+	healthProbeClients = map[int]*http.Client{}
+)
+
+func healthProbeClient(mixedPort int) *http.Client {
+	healthProbeMu.Lock()
+	defer healthProbeMu.Unlock()
+	if c, ok := healthProbeClients[mixedPort]; ok {
+		return c
+	}
+	c := &http.Client{
+		Timeout: healthProbeTimeout,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
+		},
+	}
+	healthProbeClients[mixedPort] = c
+	return c
+}
+
+// pingDataPlane performs one round-trip to https://google.com/generate_204
+// through the mixed port. Any 2xx counts as reachable; anything else -
+// timeout, refused, HTTP error - is a failure the caller may count.
+func pingDataPlane(mixedPort int) error {
+	req, err := http.NewRequest(http.MethodGet, dataPlanePingURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := healthProbeClient(mixedPort).Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // checkDataPlane asks the question status used to assume the answer to: does a
 // real HTTPS request through the local mixed port complete right now? A v6-only
-// session is probed against a v6 literal, because its public sources are v4
-// hostnames that the tunnel intentionally cannot reach.
+// session is probed against a v6 literal, because the v4 google host is one
+// this tunnel intentionally cannot reach.
 func checkDataPlane(mixedPort int, family string) healthResult {
 	if mixedPort <= 0 {
 		return healthResult{Err: fmt.Errorf("no mixed port in state")}
@@ -203,8 +268,7 @@ func checkDataPlane(mixedPort int, family string) healthResult {
 		}
 		return healthResult{OK: true, ExitIP: ip}
 	}
-	probe, err := fetchSessionProbe(mixedPort, family)
-	if err != nil {
+	if err := pingDataPlane(mixedPort); err != nil {
 		return healthResult{Err: err}
 	}
 	if family == famBoth {
@@ -212,7 +276,7 @@ func checkDataPlane(mixedPort int, family string) healthResult {
 			return healthResult{Err: fmt.Errorf("IPv6: %w", err)}
 		}
 	}
-	return healthResult{OK: true, ExitIP: probe.ExitIP}
+	return healthResult{OK: true}
 }
 
 // optionsFromState rebuilds connect options from a persisted session, so a
@@ -843,6 +907,11 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 	logf(fmt.Sprintf("数据面守护已启动 (port=%d)", opts.mixedPort))
 
 	var fails int
+	// googleDown tracks the one warned outage currently in flight: the failure
+	// line is logged once when the misses pass healthWarnLimit, and the log
+	// stays silent about the outage until the data plane answers again - at
+	// which point a single recovery line closes it out.
+	googleDown := false
 	// psiphonRestarts / psiphonUnderlayFails count consecutive Psiphon-side
 	// repairs for a Psiphon session; both reset the moment the data plane
 	// answers (see psiphon_health.go).
@@ -910,15 +979,25 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			if res.OK {
 				psiphonRestarts = 0
 				psiphonUnderlayFails = 0
-				if verdict.recovered {
-					logf("数据面已恢复")
+				if googleDown {
+					googleDown = false
+					logf("[info] google连接已恢复")
 				}
 				continue
 			}
-			logf(fmt.Sprintf("数据面探测失败 (%d/%d): %v", fails, healthFailLimit, res.Err))
+			// Success is silent; a short failure streak is silent too. Only
+			// once the streak reaches the limit is the log told, exactly
+			// once per outage (the next line would be repair).
+			if fails >= healthWarnLimit && !googleDown {
+				googleDown = true
+				logf("[warn] 连接google服务器失败")
+			}
 			continue
 		}
-		logf(fmt.Sprintf("数据面探测失败 (%d/%d): %v", healthFailLimit, healthFailLimit, res.Err))
+		if !googleDown {
+			googleDown = true
+			logf("[warn] 连接google服务器失败")
+		}
 		// An OpenVPN session is repaired by rotating the VPN Gate relay, not by
 		// rotating the underlay: the relay is the part that churns, and a bare
 		// WARP re-connect would silently drop the exit the user chose.

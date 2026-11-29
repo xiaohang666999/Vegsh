@@ -606,6 +606,12 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 				found.exit, found.colo = exitRegion(t), exitColo(t)
 			}
 			emit(found)
+			// Stream the find to the caller as it lands. Only the GUI's
+			// endpoint rescan sets onFound, so the connect path and the CLI
+			// pay nothing for this.
+			if opts.onFound != nil {
+				opts.onFound(r)
+			}
 		}
 		if r.durable {
 			atomic.AddInt32(&goodCount, 1)
