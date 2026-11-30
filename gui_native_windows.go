@@ -362,6 +362,12 @@ type natUI struct {
 	pageDragAccum   float64
 	pageDragSpot    spot
 	pageDragHasSpot bool
+	// pageDragDrop is the dropdown that was open when the press landed: "" is
+	// a drag of the page itself, anything else is a drag of that picker's list
+	// (the two exit-region pickers on the settings page). The gesture is the
+	// same either way — held in place it is a click, moved it scrolls — and it
+	// ends without clicking if that dropdown is no longer the one in front.
+	pageDragDrop string
 
 	// pageAnimAt stamps a page switch so paintShell can slide/fade the new page
 	// in; spinLoop keeps repainting until the transition window closes.
@@ -2910,6 +2916,14 @@ func (u *natUI) onDown(x, y int, b walk.MouseButton) {
 	// else just dismisses the popup without activating what is underneath.
 	if u.m.dropOpen != "" {
 		if s, ok := u.hit(x, y); ok && s.enabled && u.dropSpotOpen(s.id) {
+			// A row of a picker list that overflows is held the way the
+			// settings page holds a press: released in place it is still a
+			// click on that row, but moved it drags the list instead of
+			// picking whichever row the drag happened to start on.
+			if u.pickerRowSpot(s.id) && u.canPickerDrag() {
+				u.armPageDrag(x, y, s, true)
+				return
+			}
 			u.action(s.id)
 			return
 		}
@@ -2929,19 +2943,28 @@ func (u *natUI) onDown(x, y int, b walk.MouseButton) {
 		}
 	}
 	if y >= u.sy(shellBodyY) && u.canPageDrag() {
-		u.pageDragPending = true
-		u.pageDragActive = false
-		u.pageDragStartX = x
-		u.pageDragStartY = y
-		u.pageDragLastY = y
-		u.pageDragAccum = 0
-		u.pageDragSpot = s
-		u.pageDragHasSpot = ok
+		u.armPageDrag(x, y, s, ok)
 		return
 	}
 	if ok && s.enabled {
 		u.action(s.id)
 	}
+}
+
+// armPageDrag holds a press instead of acting on it: onMove turns it into a
+// drag once the pointer travels past the threshold, and onUp turns it into a
+// click on the spot it landed on (if any) when it never does. The surface is
+// whatever is in front right now — the page, or the open picker's list.
+func (u *natUI) armPageDrag(x, y int, s spot, hasSpot bool) {
+	u.pageDragPending = true
+	u.pageDragActive = false
+	u.pageDragStartX = x
+	u.pageDragStartY = y
+	u.pageDragLastY = y
+	u.pageDragAccum = 0
+	u.pageDragSpot = s
+	u.pageDragHasSpot = hasSpot
+	u.pageDragDrop = u.m.dropOpen
 }
 
 func (u *natUI) onUp(x, y int, b walk.MouseButton) {
@@ -2963,6 +2986,11 @@ func (u *natUI) onUp(x, y int, b walk.MouseButton) {
 	}
 	if u.pageDragPending {
 		u.pageDragPending = false
+		// The click belongs to the surface the press landed on. If the picker
+		// closed while the button was down, its row is gone and must not fire.
+		if u.pageDragDrop != u.m.dropOpen {
+			return
+		}
 		if u.pageDragHasSpot && u.pageDragSpot.enabled {
 			u.action(u.pageDragSpot.id)
 		}
@@ -3060,7 +3088,10 @@ func (u *natUI) onMove(x, y int, b walk.MouseButton) {
 		}
 	}
 	if u.pageDragPending || u.pageDragActive {
-		if b == 0 {
+		// The gesture ends when the button is no longer held, and also when the
+		// surface it started on is gone (its picker closed under the pointer):
+		// what is left in front must not be scrolled or clicked by it.
+		if b == 0 || u.pageDragDrop != u.m.dropOpen {
 			u.pageDragPending = false
 			u.pageDragActive = false
 		} else {
@@ -3074,7 +3105,13 @@ func (u *natUI) onMove(x, y int, b walk.MouseButton) {
 				if dx*dx+dy*dy >= thresh*thresh {
 					u.pageDragPending = false
 					u.pageDragActive = true
-					u.pageDragLastY = y
+					// A page starts moving from where the pointer is now. A
+					// picker list moves a whole row at a time, so it keeps
+					// counting from the press itself: the travel that got the
+					// drag recognised is part of the way to its first row.
+					if u.pageDragDrop == "" {
+						u.pageDragLastY = y
+					}
 					u.m.hover = ""
 				}
 			}
@@ -3119,7 +3156,103 @@ func (u *natUI) canPageDrag() bool {
 	return false
 }
 
+// pickerRowSpot reports whether id is a row of the open picker's scrolling
+// list, as opposed to its header field or the buttons above the list. Only the
+// two exit-region pickers on the settings page are draggable. Every other
+// dropdown still acts on the press, including the two that also scroll with
+// the wheel (the home node list and the subscription manager).
+func (u *natUI) pickerRowSpot(id string) bool {
+	switch u.m.dropOpen {
+	case "region":
+		return strings.HasPrefix(id, "pickregion:")
+	case "vpnregion":
+		return strings.HasPrefix(id, "pickvpnregion:") ||
+			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:")
+	}
+	return false
+}
+
+// pickerScroll hands back the open picker's scroll offset (in rows) and the
+// furthest it may go — the same range the wheel and the painter use. scroll is
+// nil when the open dropdown is not one of the exit-region pickers.
+func (u *natUI) pickerScroll() (scroll *int, max int) {
+	switch u.m.dropOpen {
+	case "region":
+		scroll, max = &u.m.regionScroll, 1+len(currentPsiphonRegions())-regionPopupRows
+	case "vpnregion":
+		scroll, max = &u.m.vpnScroll, len(u.vpnPopupRows())-vpnRegionPopupRows
+	}
+	if max < 0 {
+		max = 0
+	}
+	return scroll, max
+}
+
+// canPickerDrag is canPageDrag for the open picker: its list has to overflow.
+// A list that fits has nothing to drag, so a press on it stays the immediate
+// click it has always been.
+func (u *natUI) canPickerDrag() bool {
+	scroll, max := u.pickerScroll()
+	return scroll != nil && max > 0
+}
+
+// dragPickerBy scrolls the open picker's list by dy device pixels of pointer
+// travel, the way dragPageBy moves the settings page: pulling down brings the
+// earlier rows into view. The list is drawn in whole rows, so the travel is
+// turned into rows, one row of list per row of travel. It steps as soon as the
+// pointer is more than half a row away from where the last step left it, so
+// the row that was grabbed stays under the pointer instead of trailing a full
+// row behind; the few pixels on top of that half row are hysteresis, so a hand
+// resting on the boundary cannot flick the list back and forth. Travel pushed
+// against either end of the list is dropped, not owed: turning back there does
+// not first have to undo it.
+func (u *natUI) dragPickerBy(dy int) {
+	scroll, max := u.pickerScroll()
+	if scroll == nil {
+		return
+	}
+	row := pickerRowH * u.k
+	if row < 1 {
+		row = 1
+	}
+	slack := 3 * u.k
+	if slack < 1 {
+		slack = 1
+	}
+	trip := row/2 + slack
+	u.pageDragAccum += float64(dy)
+	moved := 0
+	for u.pageDragAccum >= trip {
+		u.pageDragAccum -= row
+		moved++
+	}
+	for u.pageDragAccum <= -trip {
+		u.pageDragAccum += row
+		moved--
+	}
+	next := *scroll - moved
+	if next <= 0 {
+		next = 0
+		if u.pageDragAccum > 0 {
+			u.pageDragAccum = 0
+		}
+	}
+	if next >= max {
+		next = max
+		if u.pageDragAccum < 0 {
+			u.pageDragAccum = 0
+		}
+	}
+	*scroll = next
+}
+
 func (u *natUI) dragPageBy(dy int) {
+	// A press that landed on an open picker drags that picker's list; the page
+	// underneath stays where it is.
+	if u.pageDragDrop != "" {
+		u.dragPickerBy(dy)
+		return
+	}
 	if u.m.page == pageSettings {
 		k := u.k
 		if k <= 0 {
