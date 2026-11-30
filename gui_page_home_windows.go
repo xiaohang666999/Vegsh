@@ -1267,12 +1267,18 @@ func (u *natUI) captureAnchor() (x, y, w, h float64) {
 }
 
 // regionPopupRows is how many rows the Psiphon region popup shows at once; the
-// wheel scrolls the rest (the live egress set can exceed 30 countries).
+// wheel, or a drag on the list, scrolls the rest (the live egress set can
+// exceed 30 countries).
 const regionPopupRows = 13
+
+// pickerRowH is one row of either exit-region picker, in design units. Both
+// popups lay their lists out with it and a drag on the list steps by it, so a
+// row's worth of pointer travel is always exactly one row of scrolling.
+const pickerRowH = 34.0
 
 func (u *natUI) paintRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 34.0
+		rowH = pickerRowH
 		pad  = 6.0
 		pw   = 300.0
 	)
@@ -1391,7 +1397,8 @@ func (u *natUI) paintRegionDropdownSmall(c *walk.Canvas, x, y, w, h float64, ena
 // ---------------------------------------------------------------------------
 
 // vpnRegionPopupRows is how many rows the country popup shows at once; the
-// wheel scrolls the rest (VPN Gate can expose 30+ countries).
+// wheel, or a drag on the list, scrolls the rest (VPN Gate can expose 30+
+// countries).
 const vpnRegionPopupRows = 9
 
 // paintOpenVPNRegionDropdownSmall is the VPN Gate region control. As with the
@@ -1575,7 +1582,7 @@ func (u *natUI) vpnCountrySub(c vpnGateCountry) string {
 
 func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH      = 34.0
+		rowH      = pickerRowH
 		pad       = 6.0
 		pw        = 440.0 // 两枚头部按钮并排，较原来的 348 加宽，避免与标题文字重叠
 		headerH   = 36.0
