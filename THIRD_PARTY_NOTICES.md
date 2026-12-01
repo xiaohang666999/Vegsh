@@ -53,6 +53,8 @@ Unlike the `core\` binaries above, these are Go packages **linked into** the
 |---|---|---|
 | lxn/walk (Win32 GUI toolkit) | BSD-3-Clause | vendored at `third_party/walk`, see `third_party/walk/LICENSE` + `AUTHORS` |
 | lxn/win, golang.org/x/*, other Go modules | per-upstream (BSD/MIT/Apache) | pinned in `go.mod`; license text in each module |
+| ProtonMail/go-srp (SRP-6a password proof for the Proton exit's login/signup) | MIT | `go.mod` dependency, module cache |
+| jchv/go-webview2 (Edge WebView2 COM bindings for the in-app human-verification dialog) | MIT; embeds Microsoft's `WebView2Loader.dll` (Microsoft Software License Terms, redistributable) | `go.mod` dependency; the DLL is embedded in the module's `webviewloader` package |
 
 `third_party/walk` is a verbatim copy of upstream `lxn/walk`
 `v0.0.0-20210112085537-c389da54e794` plus **one local fix**: `bufferedPaint`

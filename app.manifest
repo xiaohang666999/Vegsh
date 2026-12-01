@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.2611.1" processorArchitecture="amd64" name="warp-client" type="win32"/>
+  <assemblyIdentity version="1.0.2612.1" processorArchitecture="amd64" name="warp-client" type="win32"/>
   <description>WARP Client</description>
   <dependency>
     <dependentAssembly>

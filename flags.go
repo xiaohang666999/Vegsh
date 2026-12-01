@@ -159,6 +159,19 @@ type options struct {
 	// slow beats nothing.
 	openvpnAcceptSlow bool
 
+	// Proton exit (V3): a Proton VPN WireGuard server chained behind the base
+	// protocol via dialer-proxy, rendered as mihomo's wireguard outbound.
+	// protonRegion is the ISO alpha-2 exit preference ("" = best score);
+	// protonServer is filled by the connect pipeline (or restored from state
+	// by the health guard) with the server this session exits through;
+	// protonPrivKey is the session's x25519 private key (base64) — kept in
+	// state so a repair re-renders the same tunnel without a new certificate.
+	protonMode    bool
+	protonRegion  string
+	protonServer  *protonServer
+	protonPrivKey string
+	protonDevice  string
+
 	// skipAvailabilityCheck is the settings page's "连接时验证节点可用性"
 	// switch, inverted: with it set, a connect skips the whole data-plane
 	// availability gate — the round-trip, the throughput probe and every
@@ -310,6 +323,8 @@ var (
 		{"", "psiphon-exe", "PATH", "path to the Psiphon executable (else PSIPHON_EXE env or <coreDir>/psiphon.exe)"},
 		{"", "openvpn", "", "OpenVPN exit (V2): chain a VPN Gate relay behind the base protocol (IPv4 only; wins over --psiphon)"},
 		{"", "openvpn-region", "ISO", "preferred VPN Gate exit country (ISO alpha-2, empty = fastest reachable node)"},
+		{"", "proton", "", "Proton VPN exit (V3): chain a Proton WireGuard server behind the base protocol (IPv4 only; wins over --openvpn/--psiphon); registers a free guest account on first use"},
+		{"", "proton-region", "ISO", "preferred Proton exit country (ISO alpha-2, empty = best free server)"},
 		{"", "top", "N", "reserved: number of top endpoints to keep in the cache"},
 	}}
 
@@ -438,6 +453,17 @@ func setupRegisterFlags(fs *flag.FlagSet, o *options) {
 	o.perSubnet = registerSample
 }
 
+// setupProtonRegisterFlags shapes the proton-register command: the base
+// protocol flags only matter for the blocked-network fallback, which brings a
+// base tunnel up first and registers through it.
+func setupProtonRegisterFlags(fs *flag.FlagSet, o *options) {
+	addNetFlags(fs, o)
+	addAWGFlags(fs, o)
+	fs.BoolVar(&o.plain, "plain", false, "")
+	fs.StringVar(&o.corePath, "core", "", "")
+	o.proto = protoAWG
+}
+
 func setupFindJunkFlags(fs *flag.FlagSet, o *options) {
 	addNetFlags(fs, o)
 	addI1GenFlags(fs, o)
@@ -517,6 +543,10 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.psiphonExe, "psiphon-exe", "", "")
 	fs.BoolVar(&o.openvpnMode, "openvpn", false, "")
 	fs.StringVar(&o.openvpnRegion, "openvpn-region", "", "")
+	// Proton exit (V3): --proton enables it; --proton-region narrows the
+	// free-server pick. The account is created on first use.
+	fs.BoolVar(&o.protonMode, "proton", false, "")
+	fs.StringVar(&o.protonRegion, "proton-region", "", "")
 	// Skip the connect-time availability/speed gate (the settings page's
 	// "连接时验证节点可用性" switch): connect directly, even to a node that
 	// would be rejected for measuring too slow.

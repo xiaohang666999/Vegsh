@@ -80,6 +80,12 @@
   vegsh.exe connect -p awg        连接(awg/wg/masque/masque-h2)
   vegsh.exe connect -p awg --psiphon
                                         基础协议 + Psiphon 出口(最终出口 IP 变为 Psiphon 的)
+  vegsh.exe connect -p awg --proton
+                                        基础协议 + Proton VPN 出口(首次自动注册免费账号)
+  vegsh.exe connect -p awg --proton --proton-region JP
+                                        同上,并优先选日本的免费服务器
+  vegsh.exe proton-register        单独注册/查看 Proton 免费账号(可能弹出人机验证)
+  vegsh.exe proton-logout          删除已保存的 Proton 账号,下次连接重新注册
   vegsh.exe connect --tun         TUN 全局模式(需管理员)
   vegsh.exe status                查看出口 IP/延迟/国家
   vegsh.exe list                  查看缓存的端点
@@ -104,6 +110,17 @@
      status 会显示组合态,如 session=AWG-Psiphon。
      也可用环境变量指定路径:PSIPHON_EXE、PSIPHON_CONFIG。
      注意:Psiphon 组件为 GPL-3.0,以独立进程 + 本地 SOCKS 方式集成,不并入主程序。
+
+  Q: Proton VPN 出口怎么用?
+  A: 在「设置 → 出口与启动」打开「Proton 出口」,或
+     vegsh.exe connect -p awg --proton
+     基础协议(WG/AWG/MASQUE 或订阅节点)负责内层承载,最终公网出口 IP 变为
+     Proton 免费服务器的;status 显示 session=AWG-Proton。
+     首次连接时程序会自动注册一个免费游客账号(随机用户名与密码,不填写任何
+     个人信息),保存在 proton-account.json;可在「出口地区」里选择国家。
+     注册时若 Proton 要求人机验证,程序内会弹出验证窗口(基于 Microsoft Edge
+     WebView2 运行时,Windows 10/11 一般已随系统安装);完成验证后注册自动继续。
+     若本机没有 WebView2 运行时,可先安装「Microsoft Edge WebView2 Runtime」。
 
   Q: 默认代理端口?
   A: 混合端口 7890 (HTTP+SOCKS),系统代理自动设置;

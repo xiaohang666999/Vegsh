@@ -397,6 +397,11 @@ const (
 	// selector that lists itself ("loop is detected in ProxyGroup").
 	mihomoOpenVPNName  = "OpenVPN Exit"
 	mihomoOpenVPNGroup = "OPENVPN"
+	// Proton exit (V3): one wireguard outbound (a Proton VPN server) chained
+	// behind the base protocol with dialer-proxy. Same naming rule as the
+	// OpenVPN exit: the proxy and its selector must differ.
+	mihomoProtonName  = "Proton Exit"
+	mihomoProtonGroup = "PROTON"
 	// openvpnHandshakeTimeout is the outbound's own ceiling. mihomo detaches it
 	// from the inbound dial timeout, so a slow public relay still completes the
 	// handshake while the first client request has already given up; the

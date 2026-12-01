@@ -90,6 +90,16 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 			kv{"dialer-proxy", quoted(base)})
 		writeYAML(&b, exit, "  ", "- ")
 		egress = mihomoOpenVPNName
+	case opts.protonMode && opts.protonServer != nil:
+		// V3 Proton exit: a Proton WireGuard server chained behind the
+		// subscription node, the same dialer-proxy shape as the OpenVPN exit.
+		if opts.protonPrivKey == "" {
+			return nil, fmt.Errorf("订阅模式的 Proton 出口缺少会话密钥")
+		}
+		exit := append(protonWGOutbound(*opts.protonServer, opts.protonPrivKey, nestedMTU(opts.mtu)),
+			kv{"dialer-proxy", quoted(base)})
+		writeYAML(&b, exit, "  ", "- ")
+		egress = mihomoProtonName
 	case opts.psiphonMode:
 		// The Psiphon SOCKS listener is loopback: it must be dialed directly.
 		// A dialer-proxy here would reach 127.0.0.1 through the remote node's

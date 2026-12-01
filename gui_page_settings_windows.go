@@ -20,7 +20,9 @@ const (
 	setConnBase = 358.0 // LAN sharing off: no credential rows at all
 	setConnLan  = 482.0 // sharing on: + two credential rows and the hint line
 	setRoutingH = 300.0
-	setExitH    = 392.0
+	// Three exit rows (Psiphon, OpenVPN, Proton) at 104 each, then the two
+	// startup rows and the hint line.
+	setExitH = 496.0
 )
 
 // setConnHeight follows the sharing switch. The credential rows do not exist
@@ -598,18 +600,43 @@ func (u *natUI) paintSetExit(c *walk.Canvas, x, y, w float64) {
 	// does not need the OpenVPN switch to be on.
 	u.paintOpenVPNRegionDropdownSmall(c, vx, vy, vw, vh, ovpnOK)
 
-	u.rowToggle(c, x, cy+208, w, "set:autostart", tr("开机自动启动"),
+	// V3: the Proton exit — a Proton WireGuard server behind the base
+	// protocol. Rendered through mihomo's wireguard outbound (the same type
+	// the wg base protocol uses), so it needs a core that parses wireguard;
+	// it is IPv4 like the other two exits. The sub line says whether a guest
+	// account already exists, since that is what the first connect creates.
+	prOK := u.protonExitAvailable()
+	prSub := tr("经 Proton VPN 免费服务器出站（首次连接自动注册账号）")
+	if a, ok := loadProtonAccount(); ok {
+		prSub = trf("经 Proton VPN 免费服务器出站（账号 %s）", a.Username)
+	}
+	if !prOK {
+		switch {
+		case !v6OK:
+			prSub = tr("仅 IPv6 下不可用：Proton 出口为 IPv4")
+		case !u.exitOK():
+			prSub = tr("链式协议（双层隧道）下不可叠加 Proton")
+		default:
+			prSub = tr("当前核心不支持 WireGuard 出站")
+		}
+	}
+	u.rowToggle(c, x, cy+208, w, "proton", tr("Proton 出口"), prSub, u.m.proton, prOK)
+	u.txt(c, x+16, cy+264, 120, 20, tr("出口地区"), u.f.f10, th.text)
+	px, py, pw, ph := u.protonRegionAnchor()
+	u.paintProtonRegionDropdownSmall(c, px, py, pw, ph, prOK)
+
+	u.rowToggle(c, x, cy+312, w, "set:autostart", tr("开机自动启动"),
 		tr("写入当前用户的启动项"), s.AutoStart, true)
-	u.rowToggle(c, x, cy+262, w, "set:autoconnect", tr("启动后自动连接"),
+	u.rowToggle(c, x, cy+366, w, "set:autoconnect", tr("启动后自动连接"),
 		tr("程序启动即连接上次的协议"), s.AutoConnect, true)
 
 	switch {
 	case s.CaptureMode == captureTun && !core.IsElevated():
-		u.txt(c, x+16, cy+316, w-32, 18, tr("TUN 需要管理员权限：请以管理员身份重新运行"), u.f.f9, th.warn)
+		u.txt(c, x+16, cy+420, w-32, 18, tr("TUN 需要管理员权限：请以管理员身份重新运行"), u.f.f9, th.warn)
 	case u.m.setDirty:
-		u.txt(c, x+16, cy+316, w-32, 18, tr("有改动：重新连接后生效"), u.f.f9, th.warn)
+		u.txt(c, x+16, cy+420, w-32, 18, tr("有改动：重新连接后生效"), u.f.f9, th.warn)
 	default:
-		u.txt(c, x+16, cy+316, w-32, 18, tr("端口、地址族与接管方式在下次连接时生效"), u.f.f8, th.faint)
+		u.txt(c, x+16, cy+420, w-32, 18, tr("端口、地址族与接管方式在下次连接时生效"), u.f.f8, th.faint)
 	}
 }
 

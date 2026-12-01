@@ -208,6 +208,13 @@ func runConnectInner(ctx context.Context, opts options) error {
 	if opts.connMode == "subscription" {
 		return runConnectSubscription(ctx, opts)
 	}
+	// V3 Proton exit: same two-axis shape as OpenVPN (base protocol carries the
+	// exit's dials), but the exit is a Proton WireGuard server from an
+	// authenticated pool, so it has its own account/server preparation and
+	// its own runner.
+	if opts.protonMode {
+		return runConnectProton(ctx, opts)
+	}
 	// V2 OpenVPN exit: same two-axis shape as Psiphon (base protocol carries the
 	// exit's dials), but the exit is mihomo's native openvpn outbound instead of
 	// an external SOCKS sidecar, so it has its own node pool and verification.
@@ -1522,7 +1529,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// so rotate to another cached endpoint instead of calling that a usable
 	// connection. Bounded: after warpSpeedRetries rejects the rest of the
 	// candidates are accepted, so a genuinely slow network still connects.
-	if opts.speedGate && !opts.openvpnMode && !opts.psiphonMode &&
+	if opts.speedGate && !opts.openvpnMode && !opts.psiphonMode && !opts.protonMode &&
 		opts.pick == "" && !opts.acceptSlowWarp &&
 		probe.MeasuredBps > 0 && probe.MeasuredBps < warpMinBps {
 		bps := probe.MeasuredBps
@@ -1559,7 +1566,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// different country: seeding the carrier geo is exactly what makes the
 	// flag show US first and GB later. Leave those fields to the exit probe.
 	country, colo, city := ce.Country, ce.Colo, ce.NodeCity
-	if opts.psiphonMode || opts.openvpnMode {
+	if opts.psiphonMode || opts.openvpnMode || opts.protonMode {
 		country, colo, city = "", "", ""
 	}
 	state := clientState{
@@ -1607,6 +1614,28 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		}
 		state.Colo = ""
 		state.NodeCity = ""
+	}
+	// The Proton exit travels in state the same way: the server (address,
+	// port, key) and the session's private key, so a health repair re-renders
+	// the identical tunnel. The country is the server's exit country — the
+	// carrier's geo must not paint the home page's flag.
+	if opts.protonMode && opts.protonServer != nil {
+		srv := *opts.protonServer
+		state.ProtonMode = true
+		state.ProtonRegion = opts.protonRegion
+		state.ProtonServer = &srv
+		state.ProtonPrivKey = opts.protonPrivKey
+		if acct, ok := loadProtonAccount(); ok {
+			state.ProtonAccount = acct.Username
+		}
+		if srv.ExitCountry != "" {
+			state.Country = srv.ExitCountry
+		}
+		state.Colo = ""
+		state.NodeCity = ""
+		if srv.City != "" {
+			state.NodeCity = srv.City
+		}
 	}
 	// The exit IP may legitimately stay empty when every probe URL refuses
 	// this egress (CN nodes 403 speed.cloudflare.com): the round-trip itself
@@ -1881,6 +1910,13 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	state.OpenVPNMode = false
 	state.OpenVPNRegion = ""
 	state.OpenVPNNode = nil
+	// The Proton exit is part of the same session: clearing it here keeps a
+	// later health repair or reconnect from resurrecting a server the user
+	// already disconnected.
+	state.ProtonMode = false
+	state.ProtonRegion = ""
+	state.ProtonServer = nil
+	state.ProtonPrivKey = ""
 	_ = saveState(state)
 	fmt.Fprintln(os.Stderr, errPal.ok("disconnected"))
 	return nil

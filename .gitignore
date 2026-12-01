@@ -32,6 +32,14 @@ routing-*-test.yaml
 # VPN Gate runtime state: cached relay lists embed live OpenVPN profiles and
 # private keys, so they never belong in the repository.
 vpngate-*.json
+
+# Proton exit runtime state: the guest account file holds its password and
+# tokens, the server cache and last-good record are per-install, and the
+# human-verification dialog's WebView2 profile is browser data.
+proton-account.json
+proton-servers.json
+proton-last.json
+webview2-hv/
 warp-report-*.txt
 health-owner
 

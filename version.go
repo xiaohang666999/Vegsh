@@ -15,7 +15,9 @@ import (
 const coreRepoURL = "https://github.com/MetaCubeX/mihomo"
 
 // Set through -ldflags "-X main.version=" from the git tag; see VERSIONING.md.
-var version = "dev"
+// The default is the current release so a plain "go build" reports a real
+// number too (pack.ps1 overrides it with the version it packages).
+var version = "1.0.2612.01"
 
 // windowsGUIBuild is "1" only in the -H windowsgui build (pack.ps1 injects
 // it). The UAC proxy helper may only run from that build: relaunching a

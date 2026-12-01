@@ -142,6 +142,14 @@ type clientState struct {
 	OpenVPNMode   bool         `json:"openvpn_mode,omitempty"`
 	OpenVPNRegion string       `json:"openvpn_region,omitempty"`
 	OpenVPNNode   *vpnGateNode `json:"openvpn_node,omitempty"`
+	// Proton exit (V3): the server this session exits through plus the
+	// session's x25519 private key, so a guard repair re-renders the same
+	// tunnel without going back to the API for a new certificate.
+	ProtonMode    bool          `json:"proton_mode,omitempty"`
+	ProtonRegion  string        `json:"proton_region,omitempty"`
+	ProtonServer  *protonServer `json:"proton_server,omitempty"`
+	ProtonPrivKey string        `json:"proton_priv_key,omitempty"`
+	ProtonAccount string        `json:"proton_account,omitempty"`
 	// SubMode marks a subscription (mode B) session. A repair rebuilds the
 	// session from state.json alone, and without this flag it would render a
 	// WARP config for a session whose whole point is not using WARP.
@@ -642,6 +650,33 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		exit := append(mihomoOpenVPNProxy(profile, nestedMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
 		proxyBody = renderProxiesYAML([][]kv{base, exit})
 		egressName = mihomoOpenVPNName
+	case opts.protonMode:
+		// V3 Proton exit: the final egress is a Proton WireGuard server
+		// rendered as mihomo's wireguard outbound, dialled through the base
+		// protocol exactly like the OpenVPN exit above. Same refusal of a
+		// nested base (a third outbound for no benefit), same requirement
+		// that the connect pipeline filled in the server.
+		if outer != nil {
+			return nil, fmt.Errorf("Proton 出口不支持嵌套协议")
+		}
+		if opts.protonServer == nil {
+			return nil, fmt.Errorf("Proton 出口缺少服务器")
+		}
+		if opts.protonPrivKey == "" {
+			return nil, fmt.Errorf("Proton 出口缺少会话密钥")
+		}
+		endpoint := ce.Endpoint
+		if _, _, err := net.SplitHostPort(endpoint); err != nil {
+			endpoint = net.JoinHostPort(endpoint, strconv.Itoa(primaryWarpPorts[0]))
+		}
+		baseName = mihomoName(run)
+		base, err := mihomoProxy(renderOpts, baseName, endpoint, run, opts.mtu, confDNSList(opts))
+		if err != nil {
+			return nil, err
+		}
+		exit := append(protonWGOutbound(*opts.protonServer, opts.protonPrivKey, nestedMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
+		proxyBody = renderProxiesYAML([][]kv{base, exit})
+		egressName = mihomoProtonName
 	case opts.psiphonMode:
 		// V1 Psiphon exit: the client's egress is Psiphon's localhost socks5,
 		// rendered alongside the base protocol that Psiphon dials its own
@@ -714,6 +749,15 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 			fmt.Fprintf(&b, "  - %s\n", r)
 		}
 		fmt.Fprintf(&b, "  - MATCH,%s\n", routingFallback(opts, mihomoOpenVPNGroup))
+		return []byte(b.String()), nil
+	}
+	if opts.protonMode {
+		fmt.Fprintf(&b, "  - name: %s\n    type: select\n    proxies:\n      - %s\n", mihomoProtonGroup, egressName)
+		b.WriteString("rules:\n")
+		for _, r := range routeRules(opts, mihomoProtonGroup) {
+			fmt.Fprintf(&b, "  - %s\n", r)
+		}
+		fmt.Fprintf(&b, "  - MATCH,%s\n", routingFallback(opts, mihomoProtonGroup))
 		return []byte(b.String()), nil
 	}
 	if opts.psiphonMode {
@@ -1643,6 +1687,9 @@ func (s clientState) sessionLabel() string {
 	if s.OpenVPNMode {
 		label += "-OpenVPN"
 	}
+	if s.ProtonMode {
+		label += "-Proton"
+	}
 	return label
 }
 
@@ -1676,6 +1723,9 @@ func (s clientState) statusLine() string {
 	}
 	if s.OpenVPNMode && s.OpenVPNNode != nil {
 		parts = append(parts, "relay="+s.OpenVPNNode.id())
+	}
+	if s.ProtonMode && s.ProtonServer != nil {
+		parts = append(parts, "proton="+s.ProtonServer.label())
 	}
 	if s.Country != "" {
 		parts = append(parts, "country="+s.Country)

@@ -80,6 +80,9 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 	if opts.openvpnMode {
 		label = "订阅+VPN Gate"
 	}
+	if opts.protonMode {
+		label = "订阅+Proton"
+	}
 	stageMsg(fmt.Sprintf("[%s] 前置节点 %s", label, opts.activeProxy))
 	stageMsg(fmt.Sprintf("[%s] 开始连接（不使用 WARP）…", label))
 
@@ -213,6 +216,55 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 			lastErr = fmt.Errorf("没有可用的 VPN Gate 节点")
 		}
 		return fmt.Errorf("订阅模式的 VPN Gate 出口全部失败: %w", lastErr)
+	case opts.protonMode:
+		// Subscription mode has no WARP pipeline to prepare the Proton side:
+		// the caller only sets the switch, so the account, the server list
+		// and the key pair are prepared here. The API goes direct first and
+		// falls back to the base node's route through a temporary session,
+		// exactly like the WARP-mode runner does.
+		servers, privKey, perr := protonSubscriptionCandidates(ctx, opts, ce, run, bin, cDir, label)
+		if perr != nil {
+			return perr
+		}
+		opts.protonPrivKey = privKey
+		opts.protonDevice = protonDeviceName()
+		stageMsg(fmt.Sprintf("[%s] 出口候选：%d 个 Proton 免费服务器（按评分）", label, len(servers)))
+		var lastErr error
+		for i := range servers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			srv := servers[i]
+			opts.protonServer = &srv
+			stageMsg(fmt.Sprintf("[%s] 前置 %s + Proton %s（%s，%d/%d）…",
+				label, opts.activeProxy, srv.label(), srv.ExitCountry, i+1, len(servers)))
+			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, label, nil)
+			if serr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if localCoreError(serr) {
+					return fmt.Errorf("本地内核无法启动：%v（请关闭占用同一端口的其它代理客户端后重试）", serr)
+				}
+				lastErr = serr
+				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("Proton 服务器 %s: %v", srv.label(), serr)))
+				continue
+			}
+			rememberLastGoodProton(srv)
+			state.SubMode = true
+			if err := saveState(state); err != nil {
+				fmt.Fprintln(os.Stderr, errPal.warn("state not persisted: "+err.Error()))
+			}
+			stageMsg(fmt.Sprintf("[%s] 连接成功（前置 = 订阅节点，出口 = Proton %s）", label, srv.label()))
+			if !opts.noGuard {
+				ensureSessionGuard(state, opts.followDataGuardSetting)
+			}
+			return nil
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("没有可用的 Proton 服务器")
+		}
+		return fmt.Errorf("订阅模式的 Proton 出口全部失败: %w", lastErr)
 	}
 
 	state, err := startAndVerify(ctx, opts, ce, run, bin, cDir, label, nil)

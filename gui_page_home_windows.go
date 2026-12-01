@@ -486,7 +486,9 @@ func (u *natUI) paintHomeHints(c *walk.Canvas, g homeGeo) {
 		mode = tr("订阅模式")
 	}
 	exit := tr("直连")
-	if u.m.openvpn {
+	if u.m.proton {
+		exit = "Proton"
+	} else if u.m.openvpn {
 		exit = "VPN Gate"
 	} else if u.m.psiphon {
 		exit = "Psiphon"
@@ -1024,6 +1026,9 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 	case "vpnregion":
 		ax, ay, aw, ah := u.openvpnRegionAnchor()
 		u.paintVPNRegionPopup(c, ax, ay, aw, ah)
+	case "protonregion":
+		ax, ay, aw, ah := u.protonRegionAnchor()
+		u.paintProtonRegionPopup(c, ax, ay, aw, ah)
 	case "family":
 		ax, ay, aw, ah := u.familyAnchor()
 		u.paintFamilyPopup(c, ax, ay, aw, ah)
@@ -1246,6 +1251,13 @@ func (u *natUI) regionAnchor() (x, y, w, h float64) {
 func (u *natUI) openvpnRegionAnchor() (x, y, w, h float64) {
 	_, _, exit := u.settingsTops()
 	return u.settingsFieldAnchor(exit, 154)
+}
+
+// protonRegionAnchor is the Proton egress dropdown, one more exit-toggle
+// below the VPN Gate one in the same card.
+func (u *natUI) protonRegionAnchor() (x, y, w, h float64) {
+	_, _, exit := u.settingsTops()
+	return u.settingsFieldAnchor(exit, 258)
 }
 
 // familyAnchor is the address-family box in the connection card.
