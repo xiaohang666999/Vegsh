@@ -92,9 +92,17 @@ func TestExitRegionChangeOnlyReconnectsLiveExit(t *testing.T) {
 		t.Fatal("Psiphon must not be live while OpenVPN is the exit")
 	}
 
+	u.m.openvpn, u.m.proton = false, true
+	if !u.protonExitActive() {
+		t.Fatal("a Proton session must re-apply a region change")
+	}
+	if u.openvpnExitActive() || u.psiphonExitActive() {
+		t.Fatal("other exits must not be live while Proton is the exit")
+	}
+
 	// Idle sessions never reconnect, whatever the switches remember.
 	u.m.connected = false
-	if u.openvpnExitActive() || u.psiphonExitActive() {
+	if u.openvpnExitActive() || u.psiphonExitActive() || u.protonExitActive() {
 		t.Fatal("a disconnected client must not reconnect on a region change")
 	}
 

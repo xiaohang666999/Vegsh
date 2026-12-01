@@ -159,6 +159,14 @@ type options struct {
 	// slow beats nothing.
 	openvpnAcceptSlow bool
 
+	// Proton VPN exit (V3): a free guest account + WireGuard outbound chained
+	// behind the base protocol. Mutually exclusive with OpenVPN / Psiphon.
+	protonMode     bool
+	protonRegion   string
+	protonNodePin  string
+	protonNode     *protonNode
+	protonAccount  *protonAccount
+
 	// skipAvailabilityCheck is the settings page's "连接时验证节点可用性"
 	// switch, inverted: with it set, a connect skips the whole data-plane
 	// availability gate — the round-trip, the throughput probe and every
@@ -310,6 +318,8 @@ var (
 		{"", "psiphon-exe", "PATH", "path to the Psiphon executable (else PSIPHON_EXE env or <coreDir>/psiphon.exe)"},
 		{"", "openvpn", "", "OpenVPN exit (V2): chain a VPN Gate relay behind the base protocol (IPv4 only; wins over --psiphon)"},
 		{"", "openvpn-region", "ISO", "preferred VPN Gate exit country (ISO alpha-2, empty = fastest reachable node)"},
+		{"", "proton", "", "Proton VPN exit (V3): register a free guest account in-process and chain a Proton WireGuard server (IPv4 only; wins over --openvpn/--psiphon)"},
+		{"", "proton-region", "ISO", "preferred Proton exit country (ISO alpha-2, empty = lowest load free server)"},
 		{"", "top", "N", "reserved: number of top endpoints to keep in the cache"},
 	}}
 
@@ -517,6 +527,8 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.psiphonExe, "psiphon-exe", "", "")
 	fs.BoolVar(&o.openvpnMode, "openvpn", false, "")
 	fs.StringVar(&o.openvpnRegion, "openvpn-region", "", "")
+	fs.BoolVar(&o.protonMode, "proton", false, "")
+	fs.StringVar(&o.protonRegion, "proton-region", "", "")
 	// Skip the connect-time availability/speed gate (the settings page's
 	// "连接时验证节点可用性" switch): connect directly, even to a node that
 	// would be rejected for measuring too slow.
@@ -583,6 +595,12 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 	validateSweepPorts(*o)
 	applyPingTarget(*o)
 	validateBestBy(o)
+	if o.protonMode {
+		o.openvpnMode = false
+		o.psiphonMode = false
+	} else if o.openvpnMode {
+		o.psiphonMode = false
+	}
 	rejectBestConfStdout(*o)
 	applyDNS(o)
 	applyTarget(o)

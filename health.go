@@ -363,6 +363,17 @@ func optionsFromState(st clientState) options {
 		opts.ipv6 = false
 		opts.family = famV4
 	}
+	if st.ProtonMode {
+		opts.protonMode = true
+		opts.protonRegion = st.ProtonRegion
+		opts.protonNode = st.ProtonNode
+		opts.protonNodePin = loadSettings().ProtonNode
+		if a, err := loadProtonAccount(); err == nil {
+			opts.protonAccount = &a
+		}
+		opts.ipv6 = false
+		opts.family = famV4
+	}
 	return opts
 }
 
@@ -774,6 +785,116 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 	return clientState{}, false
 }
 
+func repairProtonOnce(ctx context.Context, st clientState, logf func(string)) (clientState, bool) {
+	if st.SubMode {
+		return repairSubscriptionOnce(ctx, optionsFromState(st), logf)
+	}
+	cDir, err := coreDir()
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：无法定位核心目录：%v", err))
+		return clientState{}, false
+	}
+	opts := optionsFromState(st)
+	opts.protonNode = nil
+	if a, aerr := ensureProtonAccount(ctx); aerr != nil {
+		logf(fmt.Sprintf("修复失败：Proton 账号不可用：%v", aerr))
+		return clientState{}, false
+	} else {
+		opts.protonAccount = &a
+	}
+	bin, err := core.EnsureBinary(cDir, opts.corePath)
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：核心不可用：%v", err))
+		return clientState{}, false
+	}
+	results, run, err := runCachedScan(ctx, opts)
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：无法获取端点列表：%v", err))
+		return clientState{}, false
+	}
+	nodes, err := protonNodesFor(ctx, results, run, *opts.protonAccount, false)
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：无法获取 Proton 节点：%v", err))
+		return clientState{}, false
+	}
+	pin := loadSettings().ProtonNode
+	relays := protonCandidates(ctx, nodes, opts.protonRegion, pin, protonConnectNodes)
+	if len(relays) == 0 {
+		logf("修复失败：Proton 没有可用节点")
+		return clientState{}, false
+	}
+	if st.ProtonNode != nil {
+		cur := st.ProtonNode.id()
+		var ordered []protonNode
+		for _, n := range relays {
+			if n.id() != cur {
+				ordered = append(ordered, n)
+			}
+		}
+		ordered = append(ordered, *st.ProtonNode)
+		relays = ordered
+	}
+	var bases []cachedEndpoint
+	for _, ce := range results {
+		if ce.Endpoint == st.Endpoint && ce.Working {
+			bases = append(bases, ce)
+			break
+		}
+	}
+	if len(bases) == 0 && st.Endpoint != "" {
+		bases = append(bases, cachedEndpoint{Endpoint: st.Endpoint})
+	}
+	bases = append(bases, nextCandidates(results, map[string]bool{st.Endpoint: true}, connectMaxAttempts)...)
+	if len(bases) == 0 {
+		logf("修复失败：无可用基础端点")
+		return clientState{}, false
+	}
+	const maxAttempts = 4
+	attempts := 0
+	for _, ce := range bases {
+		for i := range relays {
+			if attempts >= maxAttempts || ctx.Err() != nil {
+				return clientState{}, false
+			}
+			if cur, cerr := loadState(); cerr == nil && !cur.Connected {
+				logf("会话已断开，中止修复")
+				return clientState{}, false
+			}
+			attempts++
+			node := relays[i]
+			opts.protonNode = &node
+			logf(fmt.Sprintf("切换出口 %s（%s），基础端点 %s（第 %d/%d 次）…",
+				node.id(), node.CountryShort, ce.Endpoint, attempts, maxAttempts))
+			if prev, serr := loadState(); serr == nil {
+				if kerr := stopRecordedCore(prev); kerr != nil {
+					logf(fmt.Sprintf("停止旧核心失败: %v", kerr))
+				}
+			}
+			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, "Proton", nil)
+			if serr != nil {
+				if !strings.Contains(serr.Error(), "base endpoint") {
+					markProtonFailed(node.id())
+				}
+				logf(fmt.Sprintf("出口 %s 修复失败: %v", node.id(), serr))
+				continue
+			}
+			clearProtonFailure(node.id())
+			rememberLastGoodProton(node)
+			if cur, cerr := loadState(); cerr == nil && !cur.Connected {
+				logf("会话已断开，回滚刚启动的核心")
+				rollbackRepair(state, logf)
+				return clientState{}, false
+			}
+			if saveState(state) != nil {
+				logf("状态保存失败")
+			}
+			logf("已切换到 Proton " + node.id())
+			return state, true
+		}
+	}
+	return clientState{}, false
+}
+
 // rollbackRepair undoes a repair that finished after the session it was
 // repairing had been disconnected: stop the core it started and give the host
 // its own proxy back. Everything else startAndVerify did (a written config, a
@@ -833,6 +954,9 @@ func giveUp(logf func(string)) {
 		prev.OpenVPNMode = false
 		prev.OpenVPNRegion = ""
 		prev.OpenVPNNode = nil
+		prev.ProtonMode = false
+		prev.ProtonRegion = ""
+		prev.ProtonNode = nil
 		_ = saveState(prev)
 	}
 	logf("已断开：请重新点击连接（会重新扫描端点）")
@@ -1026,6 +1150,23 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 		// An OpenVPN session is repaired by rotating the VPN Gate relay, not by
 		// rotating the underlay: the relay is the part that churns, and a bare
 		// WARP re-connect would silently drop the exit the user chose.
+		if st.ProtonMode {
+			if fe := ctx.Err(); fe != nil {
+				return nil
+			}
+			logf("Proton 出口失效：更换 Proton 节点并重建会话…")
+			if _, ok := repairProtonOnce(ctx, st, logf); ok {
+				fails = 0
+				continue
+			}
+			if done, derr := loadState(); derr == nil && !done.Connected {
+				logf("会话已由用户断开，退出守护")
+				return nil
+			}
+			logf("没有可用的 Proton 节点，结束会话")
+			giveUp(logf)
+			return nil
+		}
 		if st.OpenVPNMode {
 			if fe := ctx.Err(); fe != nil {
 				return nil

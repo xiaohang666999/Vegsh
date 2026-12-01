@@ -184,7 +184,7 @@ func (u *natUI) paintModeConnCard(c *walk.Canvas, x, y, w, h float64, sub bool) 
 
 	desc := tr("直连 Cloudflare WARP 隧道，支持多种隧道协议与节点选择。")
 	if sub {
-		desc = tr("前置节点来自导入的订阅，可叠加 OpenVPN / Psiphon 出口链。")
+		desc = tr("前置节点来自导入的订阅，可叠加 OpenVPN / Psiphon / Proton 出口链。")
 	}
 	u.txt(c, x+16, by+bh+10, w-32, 16, desc, u.f.f8, th.faint)
 

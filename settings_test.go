@@ -173,6 +173,7 @@ func TestSettingsFamilyGates(t *testing.T) {
 	}{
 		{"psiphon locks v4", clientSettings{Proto: protoWG, IPFamily: famBoth, Psiphon: true}, famV4},
 		{"openvpn locks v4", clientSettings{Proto: protoWG, IPFamily: famV6, OpenVPN: true}, famV4},
+		{"proton locks v4", clientSettings{Proto: protoWG, IPFamily: famBoth, Proton: true}, famV4},
 		{"nested proto locks v4", clientSettings{Proto: protoWWarp, IPFamily: famBoth}, famV4},
 		{"capable proto keeps v6", clientSettings{Proto: protoWG, IPFamily: famV6}, famV6},
 		{"subscription ignores warp proto", clientSettings{ConnMode: "subscription", Proto: protoWWarp, IPFamily: famBoth}, famBoth},

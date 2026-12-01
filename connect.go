@@ -208,6 +208,13 @@ func runConnectInner(ctx context.Context, opts options) error {
 	if opts.connMode == "subscription" {
 		return runConnectSubscription(ctx, opts)
 	}
+	// V3 Proton VPN exit: same two-axis shape as VPN Gate, but the exit is a
+	// WireGuard outbound authenticated with an in-process free guest account.
+	if opts.protonMode {
+		opts.openvpnMode = false
+		opts.psiphonMode = false
+		return runConnectProton(ctx, opts)
+	}
 	// V2 OpenVPN exit: same two-axis shape as Psiphon (base protocol carries the
 	// exit's dials), but the exit is mihomo's native openvpn outbound instead of
 	// an external SOCKS sidecar, so it has its own node pool and verification.
@@ -1502,13 +1509,17 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// under the floor makes every page crawl. Remember the measurement for the
 	// picker's ranking, then rotate — bounded by the loop, so a network where
 	// every relay is slow still ends connected instead of failing.
-	if opts.openvpnMode && opts.openvpnNode != nil && probe.MeasuredBps > 0 {
+	if (opts.openvpnMode && opts.openvpnNode != nil || opts.protonMode && opts.protonNode != nil) && probe.MeasuredBps > 0 {
 		bps := probe.MeasuredBps
-		rememberVPNGateSpeed(opts.openvpnNode.id(), bps)
+		if opts.openvpnMode && opts.openvpnNode != nil {
+			rememberVPNGateSpeed(opts.openvpnNode.id(), bps)
+		}
 		stageMsg(fmt.Sprintf("[%s] 出口实测速度 ≈ %d KB/s", label, bps/1024))
-		// A pinned relay is the user's choice: report its speed, never rotate
-		// away from it on speed alone.
-		if opts.openvpnSpeedGate && opts.openvpnNodePin == "" && bps < openvpnMinBps {
+		pin := opts.openvpnNodePin
+		if opts.protonMode {
+			pin = opts.protonNodePin
+		}
+		if opts.openvpnSpeedGate && pin == "" && bps < openvpnMinBps {
 			if !opts.openvpnAcceptSlow {
 				_ = c.Stop()
 				return clientState{}, &slowRelayError{bps: bps}
@@ -1522,7 +1533,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// so rotate to another cached endpoint instead of calling that a usable
 	// connection. Bounded: after warpSpeedRetries rejects the rest of the
 	// candidates are accepted, so a genuinely slow network still connects.
-	if opts.speedGate && !opts.openvpnMode && !opts.psiphonMode &&
+	if opts.speedGate && !opts.openvpnMode && !opts.psiphonMode && !opts.protonMode &&
 		opts.pick == "" && !opts.acceptSlowWarp &&
 		probe.MeasuredBps > 0 && probe.MeasuredBps < warpMinBps {
 		bps := probe.MeasuredBps
@@ -1559,7 +1570,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// different country: seeding the carrier geo is exactly what makes the
 	// flag show US first and GB later. Leave those fields to the exit probe.
 	country, colo, city := ce.Country, ce.Colo, ce.NodeCity
-	if opts.psiphonMode || opts.openvpnMode {
+	if opts.psiphonMode || opts.openvpnMode || opts.protonMode {
 		country, colo, city = "", "", ""
 	}
 	state := clientState{
@@ -1607,6 +1618,17 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		}
 		state.Colo = ""
 		state.NodeCity = ""
+	}
+	if opts.protonMode && opts.protonNode != nil {
+		node := *opts.protonNode
+		state.ProtonMode = true
+		state.ProtonRegion = opts.protonRegion
+		state.ProtonNode = &node
+		if cc := strings.ToUpper(node.CountryShort); cc != "" {
+			state.Country = cc
+		}
+		state.Colo = ""
+		state.NodeCity = node.City
 	}
 	// The exit IP may legitimately stay empty when every probe URL refuses
 	// this egress (CN nodes 403 speed.cloudflare.com): the round-trip itself
@@ -1881,6 +1903,9 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	state.OpenVPNMode = false
 	state.OpenVPNRegion = ""
 	state.OpenVPNNode = nil
+	state.ProtonMode = false
+	state.ProtonRegion = ""
+	state.ProtonNode = nil
 	_ = saveState(state)
 	fmt.Fprintln(os.Stderr, errPal.ok("disconnected"))
 	return nil

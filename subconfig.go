@@ -81,6 +81,14 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 
 	egress := base
 	switch {
+	case opts.protonMode && opts.protonNode != nil:
+		if opts.protonAccount == nil || opts.protonAccount.PrivateKey == "" {
+			return nil, fmt.Errorf("订阅模式的 Proton 出口缺少账号密钥")
+		}
+		exit := append(mihomoProtonProxy(*opts.protonNode, opts.protonAccount.PrivateKey, nestedMTU(opts.mtu)),
+			kv{"dialer-proxy", quoted(base)})
+		writeYAML(&b, exit, "  ", "- ")
+		egress = mihomoProtonName
 	case opts.openvpnMode && opts.openvpnNode != nil:
 		profile, perr := parseOVPNProfile(opts.openvpnNode.Profile)
 		if perr != nil {

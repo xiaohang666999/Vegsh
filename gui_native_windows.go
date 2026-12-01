@@ -72,6 +72,7 @@ type natModel struct {
 	innerProto string // WARP-in-WARP inner tunnel (wg|awg)
 	psiphon    bool   // Psiphon exit switch: base protocol + Psiphon (never for chained protocols)
 	openvpn    bool   // OpenVPN (VPN Gate) exit switch; mutually exclusive with Psiphon
+	proton     bool   // Proton VPN exit switch; mutually exclusive with the other exits
 	// vpnCountries is the VPN Gate pool grouped by country, for the OpenVPN
 	// region dropdown. It is derived from the cached node list, so the popup
 	// never offers a country with no node behind it. vpnNodes keeps the full
@@ -83,6 +84,9 @@ type natModel struct {
 	vpnPoolNote  string
 	vpnScroll    int  // vpnregion popup scroll (rows)
 	regionScroll int  // Psiphon region popup scroll (rows)
+	protonNodes     []protonNode
+	protonCountries []protonCountry
+	protonScroll    int
 	vpnProbeBusy bool // latency probe for the cached pool is in flight
 	vpnMeasured  bool // the current pool already carries measured latency
 	// Progress for the manual test, drawn under the picker header.
@@ -568,6 +572,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// Pool refresh and latency tests are MANUAL ONLY now. Startup only reads an
 	// already cached list: no network fetch, no TCP probe, no classification.
 	u.loadVPNGateCacheOnly()
+	u.loadProtonCacheOnly()
 
 	// Closing the window parks it in the tray instead of quitting: the session
 	// keeps running, which is what a VPN client has to do. Only the tray menu's
@@ -964,7 +969,12 @@ func (u *natUI) statusLoop() {
 			// connect itself verified makes them flicker off right after
 			// "Connected" appears.
 			exIP, cc, colo, city = st.ExitIP, st.Country, st.Colo, st.NodeCity
-			if st.OpenVPNMode && st.OpenVPNNode != nil {
+			if st.ProtonMode && st.ProtonNode != nil {
+				if ncc := strings.ToUpper(st.ProtonNode.CountryShort); ncc != "" {
+					cc = ncc
+				}
+				colo, city = "", st.ProtonNode.City
+			} else if st.OpenVPNMode && st.OpenVPNNode != nil {
 				// The relay is the egress; the carrier's WARP country is not.
 				// Older sessions saved that carrier country into Country, so
 				// the node's ISO code is the only trustworthy flag source.
@@ -1055,10 +1065,14 @@ func (u *natUI) statusLoop() {
 			if tunnelFails >= tunnelFailLimit && ownsHealth && u.m.set.AutoRepair && !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
 				tunnelFails = 0
 				openvpnSession := st.OpenVPNMode
+				protonSession := st.ProtonMode
 				u.sync(func() {
-					if openvpnSession {
+					switch {
+					case protonSession:
+						u.addLog("数据面无响应（Proton 出口失效）：正在更换出口节点…", true)
+					case openvpnSession:
 						u.addLog("数据面无响应（VPN Gate 出口失效）：正在更换出口节点…", true)
-					} else {
+					default:
 						u.addLog("数据面无响应（端点已失效）：正在自动切换到备用端点…", true)
 					}
 				})
@@ -1071,7 +1085,9 @@ func (u *natUI) statusLoop() {
 						newState clientState
 						ok       bool
 					)
-					if st.OpenVPNMode {
+					if st.ProtonMode {
+						newState, ok = repairProtonOnce(u.ctx, st, logf)
+					} else if st.OpenVPNMode {
 						// Relay first: a VPN Gate node churns far faster than the
 						// WARP underlay, and rotating the underlay would silently
 						// drop the exit the user chose.
@@ -1578,6 +1594,34 @@ func (u *natUI) loadVPNGateCacheOnly() {
 	u.m.vpnMeasured = false
 }
 
+func (u *natUI) loadProtonCacheOnly() {
+	nodes, _ := loadProtonCache()
+	if len(nodes) == 0 {
+		return
+	}
+	u.m.protonNodes = nodes
+	u.m.protonCountries = protonCountries(nodes)
+}
+
+func (u *natUI) protonNodeByID(id string) (protonNode, bool) {
+	for _, n := range u.m.protonNodes {
+		if n.id() == id {
+			return n, true
+		}
+	}
+	return protonNode{}, false
+}
+
+func (u *natUI) protonNodesIn(cc string) []protonNode {
+	var out []protonNode
+	for _, n := range u.m.protonNodes {
+		if strings.EqualFold(n.CountryShort, cc) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // fetchVPNGatePool pulls the node list and classifies it off the GUI thread.
 // It deliberately does NOT measure latency: a refresh is a pure list fetch and
 // nothing is pinged behind the user's back. The only latency shown is the real
@@ -1864,6 +1908,10 @@ func (u *natUI) vpnExitAvailable() bool {
 	return u.exitAvailable() && u.protoOK(probeOpenVPNProto)
 }
 
+func (u *natUI) protonExitAvailable() bool {
+	return u.exitAvailable()
+}
+
 // psiphonExitActive reports that the running session actually exits through
 // Psiphon: connected, the exit switch on, and a configuration able to stack it.
 // A region change re-applies by reconnecting only in this case; with the switch
@@ -1875,6 +1923,10 @@ func (u *natUI) psiphonExitActive() bool {
 // openvpnExitActive is psiphonExitActive for the VPN Gate exit.
 func (u *natUI) openvpnExitActive() bool {
 	return u.m.connected && u.m.openvpn && u.vpnExitAvailable()
+}
+
+func (u *natUI) protonExitActive() bool {
+	return u.m.connected && u.m.proton && u.protonExitAvailable()
 }
 
 // probeCore stats the core binary and, when present, asks it which protocols
@@ -2140,10 +2192,11 @@ func (u *natUI) action(id string) {
 			return
 		}
 		m.psiphon = !m.psiphon
-		// The two exits replace the same thing; enabling one turns the other
-		// off instead of letting a file/UI carry both.
+		// The stacked exits replace the same thing; enabling one turns the
+		// others off instead of letting a file/UI carry more than one.
 		if m.psiphon {
 			m.openvpn = false
+			m.proton = false
 			// The stacked exit is v4-only. Clamp the live family now:
 			// saveSettings normalizes a copy, so without this the in-memory
 			// selector would keep offering a v6 the session cannot carry.
@@ -2168,6 +2221,7 @@ func (u *natUI) action(id string) {
 		m.openvpn = !m.openvpn
 		if m.openvpn {
 			m.psiphon = false
+			m.proton = false
 			// VPN Gate is v4 end to end; clamp the family like Psiphon does.
 			if m.set.IPFamily != famV4 {
 				m.pin = ""
@@ -2186,7 +2240,30 @@ func (u *natUI) action(id string) {
 		if m.connected && !m.working && !m.connecting {
 			u.doSwitch()
 		}
-	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
+	case id == "proton":
+		if !u.exitOK() || !u.exitV6OK() {
+			return
+		}
+		m.proton = !m.proton
+		if m.proton {
+			m.psiphon = false
+			m.openvpn = false
+			if m.set.IPFamily != famV4 {
+				m.pin = ""
+				u.mutateSettings(func(s *clientSettings) {
+					s.IPFamily = famV4
+					s.Pin = ""
+				})
+			}
+		}
+		u.invalidate()
+		if m.proton {
+			u.loadProtonCacheOnly()
+		}
+		if m.connected && !m.working && !m.connecting {
+			u.doSwitch()
+		}
+	case id == "drop:region", id == "drop:vpnregion", id == "drop:protonregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
 		which := strings.TrimPrefix(id, "drop:")
 		if which == "connmode" && u.endpointTestBusy() {
 			return
@@ -2200,6 +2277,10 @@ func (u *natUI) action(id string) {
 				// Opening the picker never refreshes the pool and never runs a
 				// TCP probe. Both actions are triggered only by their buttons.
 				u.loadVPNGateCacheOnly()
+			}
+			if which == "protonregion" {
+				m.protonScroll = 0
+				u.loadProtonCacheOnly()
 			}
 			if which == "region" {
 				m.regionScroll = 0
@@ -2349,6 +2430,33 @@ func (u *natUI) action(id string) {
 			}
 		}
 		u.invalidate()
+	case strings.HasPrefix(id, "pickproton:"):
+		cc := strings.TrimPrefix(id, "pickproton:")
+		m.dropOpen = ""
+		if m.set.ProtonRegion != cc || m.set.ProtonNode != "" {
+			u.mutateSettings(func(s *clientSettings) {
+				s.ProtonRegion = cc
+				s.ProtonNode = ""
+			})
+			if u.protonExitActive() && !m.working && !m.connecting {
+				u.doSwitch()
+			}
+		}
+		u.invalidate()
+	case strings.HasPrefix(id, "pickprotonnode:"):
+		nid := strings.TrimPrefix(id, "pickprotonnode:")
+		m.dropOpen = ""
+		node, ok := u.protonNodeByID(nid)
+		if ok && (m.set.ProtonNode != nid || m.set.ProtonRegion != node.CountryShort) {
+			u.mutateSettings(func(s *clientSettings) {
+				s.ProtonNode = nid
+				s.ProtonRegion = node.CountryShort
+			})
+			if u.protonExitActive() && !m.working && !m.connecting {
+				u.doSwitch()
+			}
+		}
+		u.invalidate()
 	case strings.HasPrefix(id, "pickregion:"):
 		cc := strings.TrimPrefix(id, "pickregion:")
 		m.dropOpen = ""
@@ -2370,7 +2478,7 @@ func (u *natUI) action(id string) {
 			return
 		}
 		if f != famV4 && !u.familyV6OK() {
-			if m.psiphon || m.openvpn {
+			if m.psiphon || m.openvpn || m.proton {
 				u.addLog(tr("叠加出口仅支持 IPv4：请先关闭出口"), true)
 			} else {
 				u.addLog(trf("%s 不支持 IPv6：请先切换协议", protoDisplayName(m.proto)), true)
@@ -2514,6 +2622,10 @@ func (u *natUI) connectAsync() {
 	// they need a plain WG/AWG/MASQUE underlay; in subscription mode the
 	// imported node is the underlay, so the leftover proto must not veto them.
 	switch {
+	case m.proton && u.exitOK():
+		o.protonMode = true
+		o.protonRegion = m.set.ProtonRegion
+		o.protonNodePin = m.set.ProtonNode
 	case m.openvpn && u.exitOK():
 		o.openvpnMode = true
 		o.openvpnRegion = m.set.OpenVPNRegion
@@ -2613,7 +2725,11 @@ func (u *natUI) connectAsync() {
 	}()
 	go func() {
 		connectStage = u.connectStageHook
-		defer func() { connectStage = nil }()
+		protonHumanVerify = u.solveProtonCaptcha
+		defer func() {
+			connectStage = nil
+			protonHumanVerify = nil
+		}()
 		err := runConnectCmd(ctx, o)
 		_ = pw.Close()
 		cancel()
@@ -2662,6 +2778,9 @@ func (u *natUI) connectAsync() {
 				// when to refresh via the button in the region picker.
 				if u.m.openvpn {
 					u.loadVPNGateCacheOnly()
+				}
+				if u.m.proton {
+					u.loadProtonCacheOnly()
 				}
 			}
 			u.applyEndpoints(proto)
@@ -3329,6 +3448,21 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 	}
 	// An open VPN Gate country popup scrolls its own list: the pool can expose
 	// dozens of countries, more than fit between the field and the frame.
+	if u.m.dropOpen == "protonregion" {
+		max := len(u.protonPopupRows()) - vpnRegionPopupRows
+		if max < 0 {
+			max = 0
+		}
+		u.m.protonScroll -= delta / 40
+		if u.m.protonScroll < 0 {
+			u.m.protonScroll = 0
+		}
+		if u.m.protonScroll > max {
+			u.m.protonScroll = max
+		}
+		u.invalidate()
+		return
+	}
 	if u.m.dropOpen == "vpnregion" {
 		max := len(u.vpnPopupRows()) - vpnRegionPopupRows
 		if max < 0 {
@@ -3813,6 +3947,11 @@ var (
 // carrier until the next probe corrects it.
 func (u *natUI) displayGeo() (cc, city string) {
 	if u.m.connected {
+		if u.m.status.ProtonMode && u.m.status.ProtonNode != nil {
+			if ncc := strings.ToUpper(strings.TrimSpace(u.m.status.ProtonNode.CountryShort)); ncc != "" {
+				return ncc, firstNonEmpty(u.m.status.NodeCity, u.m.status.ProtonNode.City)
+			}
+		}
 		if u.m.status.OpenVPNMode && u.m.status.OpenVPNNode != nil {
 			if ncc := strings.ToUpper(strings.TrimSpace(u.m.status.OpenVPNNode.CountryShort)); ncc != "" {
 				return ncc, u.m.status.NodeCity

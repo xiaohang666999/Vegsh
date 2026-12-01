@@ -142,6 +142,10 @@ type clientState struct {
 	OpenVPNMode   bool         `json:"openvpn_mode,omitempty"`
 	OpenVPNRegion string       `json:"openvpn_region,omitempty"`
 	OpenVPNNode   *vpnGateNode `json:"openvpn_node,omitempty"`
+	// Proton exit (V3): the WireGuard server this session exits through.
+	ProtonMode   bool        `json:"proton_mode,omitempty"`
+	ProtonRegion string      `json:"proton_region,omitempty"`
+	ProtonNode   *protonNode `json:"proton_node,omitempty"`
 	// SubMode marks a subscription (mode B) session. A repair rebuilds the
 	// session from state.json alone, and without this flag it would render a
 	// WARP config for a session whose whole point is not using WARP.
@@ -614,6 +618,29 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		baseName string
 	)
 	switch {
+	case opts.protonMode:
+		if outer != nil {
+			return nil, fmt.Errorf("Proton 出口不支持嵌套协议")
+		}
+		if opts.protonNode == nil {
+			return nil, fmt.Errorf("Proton 出口缺少节点")
+		}
+		if opts.protonAccount == nil || opts.protonAccount.PrivateKey == "" {
+			return nil, fmt.Errorf("Proton 出口缺少账号密钥")
+		}
+		endpoint := ce.Endpoint
+		if _, _, err := net.SplitHostPort(endpoint); err != nil {
+			endpoint = net.JoinHostPort(endpoint, strconv.Itoa(primaryWarpPorts[0]))
+		}
+		baseName = mihomoName(run)
+		base, err := mihomoProxy(renderOpts, baseName, endpoint, run, opts.mtu, confDNSList(opts))
+		if err != nil {
+			return nil, err
+		}
+		exit := append(mihomoProtonProxy(*opts.protonNode, opts.protonAccount.PrivateKey, nestedMTU(opts.mtu)),
+			kv{"dialer-proxy", quoted(baseName)})
+		proxyBody = renderProxiesYAML([][]kv{base, exit})
+		egressName = mihomoProtonName
 	case opts.openvpnMode:
 		// V2 OpenVPN exit: the final egress is a VPN Gate relay rendered as
 		// mihomo's native openvpn outbound, dialled through the base protocol.
@@ -707,6 +734,15 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 	b.WriteString("proxies:\n")
 	b.WriteString(proxyBody)
 	b.WriteString("\nproxy-groups:\n")
+	if opts.protonMode {
+		fmt.Fprintf(&b, "  - name: %s\n    type: select\n    proxies:\n      - %s\n", mihomoProtonGroup, egressName)
+		b.WriteString("rules:\n")
+		for _, r := range routeRules(opts, mihomoProtonGroup) {
+			fmt.Fprintf(&b, "  - %s\n", r)
+		}
+		fmt.Fprintf(&b, "  - MATCH,%s\n", routingFallback(opts, mihomoProtonGroup))
+		return []byte(b.String()), nil
+	}
 	if opts.openvpnMode {
 		fmt.Fprintf(&b, "  - name: %s\n    type: select\n    proxies:\n      - %s\n", mihomoOpenVPNGroup, egressName)
 		b.WriteString("rules:\n")
@@ -1333,7 +1369,7 @@ func verifyTunnel(opts options, logf func(string)) (clientState, error) {
 	// the speed ranking, and 128 KiB cannot tell a healthy relay from one that
 	// merely avoided stalling.
 	payloadBytes, payloadTimeout := verifyPayloadBytes, verifyPayloadTimeout
-	if opts.openvpnMode {
+	if opts.openvpnMode || opts.protonMode {
 		payloadBytes, payloadTimeout = openvpnSpeedProbeBytes, openvpnSpeedProbeTimeout
 	}
 	logf("数据面验证：吞吐（下载载荷）…")
@@ -1345,7 +1381,7 @@ func verifyTunnel(opts options, logf func(string)) (clientState, error) {
 		// works, and failing here silently rotates the user to another country.
 		// Keep the relay, report zero speed, and let the speed gate (which is
 		// deliberately disabled for pins) decide instead.
-		if opts.openvpnMode && opts.openvpnNodePin != "" {
+		if (opts.openvpnMode && opts.openvpnNodePin != "") || (opts.protonMode && opts.protonNodePin != "") {
 			logf("固定节点吞吐探测超时，保留用户选择的出口（小请求已通）")
 			probe.MeasuredBps = 0
 		} else {
@@ -1643,6 +1679,9 @@ func (s clientState) sessionLabel() string {
 	if s.OpenVPNMode {
 		label += "-OpenVPN"
 	}
+	if s.ProtonMode {
+		label += "-Proton"
+	}
 	return label
 }
 
@@ -1650,6 +1689,13 @@ func (s clientState) sessionLabel() string {
 // session without an OpenVPN exit. It is a helper because status prints the
 // relay in both of its layouts.
 func relayRow(s clientState) string {
+	if s.ProtonMode && s.ProtonNode != nil {
+		id := s.ProtonNode.id()
+		if s.ProtonNode.CountryShort != "" {
+			id += " (" + s.ProtonNode.CountryShort + ")"
+		}
+		return id
+	}
 	if !s.OpenVPNMode || s.OpenVPNNode == nil {
 		return ""
 	}
@@ -1676,6 +1722,9 @@ func (s clientState) statusLine() string {
 	}
 	if s.OpenVPNMode && s.OpenVPNNode != nil {
 		parts = append(parts, "relay="+s.OpenVPNNode.id())
+	}
+	if s.ProtonMode && s.ProtonNode != nil {
+		parts = append(parts, "relay="+s.ProtonNode.id())
 	}
 	if s.Country != "" {
 		parts = append(parts, "country="+s.Country)

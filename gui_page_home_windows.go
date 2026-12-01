@@ -486,7 +486,9 @@ func (u *natUI) paintHomeHints(c *walk.Canvas, g homeGeo) {
 		mode = tr("订阅模式")
 	}
 	exit := tr("直连")
-	if u.m.openvpn {
+	if u.m.proton {
+		exit = "Proton"
+	} else if u.m.openvpn {
 		exit = "VPN Gate"
 	} else if u.m.psiphon {
 		exit = "Psiphon"
@@ -1024,6 +1026,9 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 	case "vpnregion":
 		ax, ay, aw, ah := u.openvpnRegionAnchor()
 		u.paintVPNRegionPopup(c, ax, ay, aw, ah)
+	case "protonregion":
+		ax, ay, aw, ah := u.protonRegionAnchor()
+		u.paintProtonRegionPopup(c, ax, ay, aw, ah)
 	case "family":
 		ax, ay, aw, ah := u.familyAnchor()
 		u.paintFamilyPopup(c, ax, ay, aw, ah)
@@ -1248,6 +1253,11 @@ func (u *natUI) openvpnRegionAnchor() (x, y, w, h float64) {
 	return u.settingsFieldAnchor(exit, 154)
 }
 
+func (u *natUI) protonRegionAnchor() (x, y, w, h float64) {
+	_, _, exit := u.settingsTops()
+	return u.settingsFieldAnchor(exit, 258)
+}
+
 // familyAnchor is the address-family box in the connection card.
 func (u *natUI) familyAnchor() (x, y, w, h float64) {
 	conn, _, _ := u.settingsTops()
@@ -1432,6 +1442,141 @@ func (u *natUI) paintOpenVPNRegionDropdownSmall(c *walk.Canvas, x, y, w, h float
 	u.textL(c, label, u.f.f10, col, u.r(x+42, y, w-60, h))
 	u.icon(c, "chevron", x+w-22, y+h/2-6, 12, th.faint)
 	u.addSpot("drop:vpnregion", box, enabled)
+}
+
+func (u *natUI) paintProtonRegionDropdownSmall(c *walk.Canvas, x, y, w, h float64, enabled bool) {
+	box := u.r(x, y, w, h)
+	u.fillRound(c, th.input, box, ctrlRadius)
+	if u.m.hover == "drop:protonregion" && enabled {
+		u.strokeRound(c, th.accentLine, box, ctrlRadius)
+	}
+	cc := u.m.set.ProtonRegion
+	col := th.text
+	if !enabled {
+		col = th.faint
+	}
+	if cc == "" {
+		u.icon(c, "globe", x+10, y+h/2-8, 16, col)
+	} else {
+		u.flagChip(c, x+10, y+(h-18)/2, 24, 18, cc)
+	}
+	label := tr("自动选择（延迟最低）")
+	if cc != "" {
+		label = regionName(cc)
+		if pin := u.m.set.ProtonNode; pin != "" {
+			if n, ok := u.protonNodeByID(pin); ok {
+				label = regionName(n.CountryShort) + " · " + n.Name
+			}
+		}
+	}
+	u.textL(c, label, u.f.f10, col, u.r(x+42, y, w-60, h))
+	u.icon(c, "chevron", x+w-22, y+h/2-6, 12, th.faint)
+	u.addSpot("drop:protonregion", box, enabled)
+}
+
+type protonPopupRow struct {
+	kind int
+	cc   string
+	node protonNode
+}
+
+func (u *natUI) protonPopupRows() []protonPopupRow {
+	rows := []protonPopupRow{{kind: vpnRowAuto}}
+	for _, co := range u.m.protonCountries {
+		rows = append(rows, protonPopupRow{kind: vpnRowCountry, cc: co.CC})
+		for _, n := range u.protonNodesIn(co.CC) {
+			rows = append(rows, protonPopupRow{kind: vpnRowNode, cc: co.CC, node: n})
+		}
+	}
+	return rows
+}
+
+func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
+	rows := u.protonPopupRows()
+	const (
+		rowH = 36.0
+		pad  = 6.0
+	)
+	visible := vpnRegionPopupRows
+	if visible > len(rows) {
+		visible = len(rows)
+	}
+	if visible < 1 {
+		visible = 1
+	}
+	ph := pad*2 + float64(visible)*rowH + 36
+	py := popupBelow(ay, ah, ph)
+	box := u.r(ax, py, aw, ph)
+	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
+	u.fillRound(c, th.card, box, panelRadius)
+	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.txt(c, ax+16, py+10, aw-32, 18, tr("Proton 免费节点"), u.f.f9, th.faint)
+
+	scroll := u.m.protonScroll
+	if scroll < 0 {
+		scroll = 0
+	}
+	max := len(rows) - visible
+	if max < 0 {
+		max = 0
+	}
+	if scroll > max {
+		scroll = max
+		u.m.protonScroll = scroll
+	}
+	end := scroll + visible
+	if end > len(rows) {
+		end = len(rows)
+	}
+	curCC := u.m.set.ProtonRegion
+	curPin := u.m.set.ProtonNode
+	for i, row := range rows[scroll:end] {
+		ry := py + 36 + pad + float64(i)*rowH
+		switch row.kind {
+		case vpnRowAuto:
+			id := "pickproton:"
+			r := u.r(ax+6, ry, aw-12, rowH)
+			if u.m.hover == id {
+				u.fillRound(c, th.cardHover, r, ctrlRadius)
+			}
+			col := th.text
+			if curCC == "" && curPin == "" {
+				col = th.accent
+			}
+			u.icon(c, "globe", ax+16, ry+rowH/2-8, 16, th.dim)
+			u.txt(c, ax+54, ry+(rowH-20)/2, aw-70, 20, tr("自动选择（延迟最低）"), u.f.f10, col)
+			u.addSpot(id, r, true)
+		case vpnRowCountry:
+			id := "pickproton:" + row.cc
+			r := u.r(ax+6, ry, aw-12, rowH)
+			if u.m.hover == id {
+				u.fillRound(c, th.cardHover, r, ctrlRadius)
+			}
+			u.flagChip(c, ax+16, ry+(rowH-18)/2, 26, 18, row.cc)
+			col := th.text
+			if curCC == row.cc && curPin == "" {
+				col = th.accent
+			}
+			u.txt(c, ax+54, ry+(rowH-20)/2, aw-70, 20, regionName(row.cc), u.f.f10, col)
+			u.addSpot(id, r, true)
+		case vpnRowNode:
+			id := "pickprotonnode:" + row.node.id()
+			r := u.r(ax+6, ry, aw-12, rowH)
+			if u.m.hover == id {
+				u.fillRound(c, th.cardHover, r, ctrlRadius)
+			}
+			col := th.text
+			if curPin == row.node.id() {
+				col = th.accent
+			}
+			label := row.node.Name
+			if row.node.City != "" {
+				label += " · " + row.node.City
+			}
+			u.txt(c, ax+54, ry+(rowH-20)/2, aw-70, 20, label, u.f.f10, col)
+			u.addSpot(id, r, true)
+		}
+	}
 }
 
 // VPN Gate picker rows. The popup is a small tree, not a flat list: a country

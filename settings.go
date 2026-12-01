@@ -84,6 +84,10 @@ type clientSettings struct {
 	// base protocol. Mutually exclusive with Psiphon — both replace the final
 	// exit, and a session can only land in one place.
 	OpenVPN bool `json:"openvpn"`
+	// Proton is the V3 egress switch: a free Proton VPN WireGuard server
+	// dialled from inside the base protocol. Mutually exclusive with OpenVPN
+	// and Psiphon — all three replace the final exit.
+	Proton bool `json:"proton"`
 	// AutoRepair is the settings page's "数据面守护" switch: it controls whether
 	// a live session may be repaired (rotate the endpoint, restart Psiphon, or
 	// swap a VPN Gate relay) after its data plane fails. The GUI still probes
@@ -101,6 +105,10 @@ type clientSettings struct {
 	// OpenVPNNode pins one relay inside that country (country-ip-port, the same
 	// id the picker shows). Empty means "auto": the connect picks by latency.
 	OpenVPNNode string `json:"openvpn_node"`
+	// ProtonRegion / ProtonNode are the Proton exit preference (ISO alpha-2
+	// and country-ip-port). Empty region means automatic.
+	ProtonRegion string `json:"proton_region"`
+	ProtonNode   string `json:"proton_node"`
 	// Pin is the endpoint the user picked as the default node; empty means the
 	// fastest cached endpoint wins.
 	Pin string `json:"pin"`
@@ -428,10 +436,14 @@ func (s *clientSettings) normalize() {
 	// practice and unverified for v6, so both stacked exits lock the family.
 	// The two exits also replace the same thing, so a file with both on is
 	// resolved to the newer switch.
+	if s.Proton {
+		s.OpenVPN = false
+		s.Psiphon = false
+	}
 	if s.OpenVPN {
 		s.Psiphon = false
 	}
-	if s.OpenVPN || s.Psiphon {
+	if s.OpenVPN || s.Psiphon || s.Proton {
 		s.IPFamily = famV4
 	}
 	s.Pin = strings.TrimSpace(s.Pin)
@@ -488,6 +500,11 @@ func (s *clientSettings) normalize() {
 		s.OpenVPNRegion = ""
 	}
 	s.OpenVPNNode = strings.TrimSpace(s.OpenVPNNode)
+	s.ProtonRegion = strings.ToUpper(strings.TrimSpace(s.ProtonRegion))
+	if len(s.ProtonRegion) != 2 {
+		s.ProtonRegion = ""
+	}
+	s.ProtonNode = strings.TrimSpace(s.ProtonNode)
 	out := s.Starred[:0]
 	for _, e := range s.Starred {
 		if e = strings.TrimSpace(e); e != "" {
@@ -637,6 +654,8 @@ func (s clientSettings) apply(o *options) {
 	o.psiphonRegion = s.PsiphonRegion
 	o.openvpnRegion = s.OpenVPNRegion
 	o.openvpnNodePin = s.OpenVPNNode
+	o.protonRegion = s.ProtonRegion
+	o.protonNodePin = s.ProtonNode
 	// Mode B: imported Clash proxies become the base outbound. Leaving these
 	// empty in mode A is exactly the previous behaviour.
 	o.connMode = s.ConnMode
