@@ -45,8 +45,11 @@ type clientSettings struct {
 	// case). Empty means "automatic" — the fastest reachable node wins.
 	OpenVPNRegion string `json:"openvpn_region"`
 	// ProtonRegion is the preferred Proton exit country (ISO alpha-2, upper
-	// case). Empty means "automatic" — Proton's own score order wins.
+	// case). Empty means "automatic" — the least-loaded server wins.
 	ProtonRegion string `json:"proton_region,omitempty"`
+	// ProtonNode pins one Proton server (ProtonServerNode.key(): name +
+	// entry IP). Empty means "any node in the region, least-loaded first".
+	ProtonNode string `json:"proton_node,omitempty"`
 	// OpenVPNNode pins one relay inside that country (country-ip-port, the same
 	// id the picker shows). Empty means "auto": the connect picks by latency.
 	OpenVPNNode string `json:"openvpn_node"`

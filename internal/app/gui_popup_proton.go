@@ -14,10 +14,26 @@ import (
 // the same height as the Psiphon one so the two exit pickers feel identical.
 const protonRegionPopupRows = 9
 
+// Row kinds of the Proton region popup: the automatic row, a country row
+// (tap to expand its servers), the country's automatic row, and one row per
+// server carrying its live load.
+const (
+	protonRowAuto = iota
+	protonRowCountry
+	protonRowCountryAuto
+	protonRowNode
+)
+
+type protonPopupRow struct {
+	kind int
+	cc   string
+	node ProtonServerNode
+}
+
 // protonRegionCountries lists the countries present in the stored Proton pool,
 // named and sorted, for the region dropdown. Empty until the account and its
-// server list have been fetched: the popup then offers only the automatic row,
-// and the first registration fills the list.
+// server list have been fetched: the popup then offers only the automatic
+// row, and the first registration fills the list.
 func protonRegionCountries() []struct{ CC, Name string } {
 	seen := map[string]bool{}
 	var out []struct{ CC, Name string }
@@ -33,10 +49,91 @@ func protonRegionCountries() []struct{ CC, Name string } {
 	return out
 }
 
+// protonNodesIn is one country's server list, least-loaded first — the same
+// ordering the connect candidates use, so the picker shows exactly what
+// auto-select would pick. The slice is a copy built from the store.
+func protonNodesIn(cc string) []ProtonServerNode {
+	var out []ProtonServerNode
+	for _, n := range loadProtonStore().Servers {
+		if strings.EqualFold(n.ExitCountry, cc) {
+			out = append(out, n)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Load != out[j].Load {
+			return out[i].Load < out[j].Load
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// protonNodeByKey resolves a stored pin (name + entry IP) back to its node.
+func protonNodeByKey(key string) (ProtonServerNode, bool) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ProtonServerNode{}, false
+	}
+	for _, n := range loadProtonStore().Servers {
+		if n.key() == key {
+			return n, true
+		}
+	}
+	return ProtonServerNode{}, false
+}
+
+// protonPopupRows builds the popup's row list: automatic, then every country
+// with its expandable server list.
+func (u *natUI) protonPopupRows() []protonPopupRow {
+	rows := []protonPopupRow{{kind: protonRowAuto}}
+	for _, co := range protonRegionCountries() {
+		rows = append(rows, protonPopupRow{kind: protonRowCountry, cc: co.CC})
+		if !strings.EqualFold(u.m.protonExpanded, co.CC) {
+			continue
+		}
+		rows = append(rows, protonPopupRow{kind: protonRowCountryAuto, cc: co.CC})
+		for _, n := range protonNodesIn(co.CC) {
+			rows = append(rows, protonPopupRow{kind: protonRowNode, cc: co.CC, node: n})
+		}
+	}
+	return rows
+}
+
+// protonEnsureRowVisible scrolls the popup just enough to keep idx on screen.
+func (u *natUI) protonEnsureRowVisible(idx int) {
+	if idx < 0 {
+		return
+	}
+	if idx < u.m.protonScroll {
+		u.m.protonScroll = idx
+	}
+	if idx >= u.m.protonScroll+protonRegionPopupRows {
+		u.m.protonScroll = idx - protonRegionPopupRows + 1
+	}
+	if u.m.protonScroll < 0 {
+		u.m.protonScroll = 0
+	}
+}
+
+// protonLoadColor maps a 0-100 load to the row's right-hand tint: the emptier
+// the greener, the fuller the warning red — the same two accents the VPN Gate
+// latency column uses.
+func protonLoadColor(load int) walk.Color {
+	switch {
+	case load <= 40:
+		return th.ok
+	case load >= 70:
+		return rx(214, 69, 69)
+	default:
+		return th.faint
+	}
+}
+
 // paintProtonRegionDropdownSmall is the settings-page Proton region control.
 // As with the other two exit pickers, enabled gates the control (protocol /
 // mode / core capability), never the exit switch itself: the saved country
-// belongs to the next session that turns the exit on.
+// belongs to the next session that turns the exit on. A pinned server shows
+// as "country · node" the same way the VPN Gate field does.
 func (u *natUI) paintProtonRegionDropdownSmall(c *walk.Canvas, x, y, w, h float64, enabled bool) {
 	box := u.r(x, y, w, h)
 	u.fillRound(c, th.input, box, ctrlRadius)
@@ -53,27 +150,30 @@ func (u *natUI) paintProtonRegionDropdownSmall(c *walk.Canvas, x, y, w, h float6
 	} else {
 		u.flagChip(c, x+10, y+(h-18)/2, 24, 18, cc)
 	}
-	label := tr("自动选择")
+	label := tr("自动选择（负载最低）")
 	if cc != "" {
 		label = vpnRegionName(cc)
+		if n, ok := protonNodeByKey(u.m.set.ProtonNode); ok && strings.EqualFold(n.ExitCountry, cc) {
+			label = vpnRegionName(cc) + " · " + n.Name
+		}
 	}
 	u.textL(c, label, u.f.f10, col, u.r(x+42, y, w-60, h))
 	u.icon(c, "chevron", x+w-22, y+h/2-6, 12, th.faint)
 	u.addSpot("drop:protonregion", box, enabled)
 }
 
-// paintProtonRegionPopup is the Proton country list: the automatic row plus
-// one row per country in the stored pool, flag + name, the saved choice in the
-// accent colour. The wheel and the drag both scroll it through
-// pickerScroll/protonScroll.
+// paintProtonRegionPopup is the Proton picker: the automatic row plus one row
+// per country; an expanded country adds its "automatic within this country"
+// row and one row per server, each showing that server's load. Nodes are
+// listed least-loaded first, exactly as the connect candidates are ordered.
 func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
 		rowH = pickerRowH
 		pad  = 6.0
 		pw   = 300.0
 	)
-	countries := protonRegionCountries()
-	items := 1 + len(countries) // automatic + countries
+	rows := u.protonPopupRows()
+	items := len(rows)
 	visible := items
 	if visible > protonRegionPopupRows {
 		visible = protonRegionPopupRows
@@ -103,18 +203,28 @@ func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		u.m.protonScroll = 0
 	}
 	cur := u.m.set.ProtonRegion
+	pin := u.m.set.ProtonNode
 	ry := py + pad
-	for i := u.m.protonScroll; i < u.m.protonScroll+visible; i++ {
-		cc := ""
-		if i > 0 {
-			cc = countries[i-1].CC
+	for i := u.m.protonScroll; i < u.m.protonScroll+visible && i < items; i++ {
+		row := rows[i]
+		switch row.kind {
+		case protonRowAuto:
+			u.protonRegionPopupRow(c, px, ry, pw, rowH, "", tr("自动选择（负载最低）"), "", cur == "" && pin == "")
+		case protonRowCountry:
+			u.protonCountryPopupRow(c, px, ry, pw, rowH, row.cc, cur == row.cc,
+				strings.EqualFold(u.m.protonExpanded, row.cc))
+		case protonRowCountryAuto:
+			u.protonRegionPopupRow(c, px, ry, pw, rowH, row.cc,
+				trf("只在 %s 国内自动选节点", vpnRegionName(row.cc)), "", cur == row.cc && pin == "")
+		case protonRowNode:
+			u.protonNodePopupRow(c, px, ry, pw, rowH, row.node, pin != "" && pin == row.node.key())
 		}
-		u.protonPopupRow(c, px, ry, pw, rowH, cc, cur == cc)
 		ry += rowH
 	}
 }
 
-func (u *natUI) protonPopupRow(c *walk.Canvas, x, y, w, h float64, cc string, cur bool) {
+// protonRegionPopupRow is vpnRegionPopupRow with Proton's pick id.
+func (u *natUI) protonRegionPopupRow(c *walk.Canvas, x, y, w, h float64, cc, name, sub string, cur bool) {
 	id := "pickprotonregion:" + cc
 	r := u.r(x+6, y, w-12, h)
 	if u.m.hover == id {
@@ -123,17 +233,64 @@ func (u *natUI) protonPopupRow(c *walk.Canvas, x, y, w, h float64, cc string, cu
 	if cc == "" {
 		u.icon(c, "globe", x+16, y+h/2-8, 16, th.dim)
 	} else {
-		u.flagChip(c, x+16, y+(h-18)/2, 26, 18, cc)
+		u.icon(c, "globe", x+30, y+h/2-7, 14, th.dim)
 	}
 	col := th.text
 	if cur {
 		col = th.accent
 	}
-	name := tr("自动选择")
-	if cc != "" {
-		name = vpnRegionName(cc)
+	if sub == "" {
+		u.txt(c, x+54, y+(h-20)/2, w-54-54, 20, name, u.f.f10, col)
+		if cur {
+			u.textC(c, "✓", u.f.f10, th.accent, u.r(x+w-46, y, 28, h))
+		}
+	} else {
+		u.txt(c, x+54, y+(h-20)/2, w-54-134, 20, name, u.f.f10, col)
+		u.textR(c, sub, u.f.f8, th.faint, u.r(x+w-128, y+(h-18)/2, 112, 18))
 	}
-	u.txt(c, x+54, y+(h-20)/2, w-70, 20, name, u.f.f10, col)
+	u.addSpot(id, r, true)
+}
+
+// protonCountryPopupRow is vpnCountryPopupRow for the Proton pool: flag,
+// expand chevron, name and the server count that hints at what the chevron
+// reveals.
+func (u *natUI) protonCountryPopupRow(c *walk.Canvas, x, y, w, h float64, cc string, cur, expanded bool) {
+	id := "protoncountry:" + cc
+	r := u.r(x+6, y, w-12, h)
+	if u.m.hover == id {
+		u.fillRound(c, th.cardHover, r, ctrlRadius)
+	}
+	u.flagChip(c, x+16, y+(h-18)/2, 26, 18, cc)
+	if expanded {
+		u.icon(c, "chevron", x+48, y+h/2-6, 12, th.accent)
+	} else {
+		u.icon(c, "chevron", x+48, y+h/2-6, 12, th.faint)
+	}
+	col := th.text
+	if cur {
+		col = th.accent
+	}
+	u.txt(c, x+68, y+(h-20)/2, w-68-110, 20, vpnRegionName(cc), u.f.f10, col)
+	u.textR(c, trf("%d 个节点", len(protonNodesIn(cc))), u.f.f8, th.faint,
+		u.r(x+w-104, y+(h-18)/2, 88, 18))
+	u.addSpot(id, r, true)
+}
+
+// protonNodePopupRow is vpnNodePopupRow for a Proton server: the logical name
+// on the left, its live load on the right, tinted by how full it is.
+func (u *natUI) protonNodePopupRow(c *walk.Canvas, x, y, w, h float64, n ProtonServerNode, cur bool) {
+	id := "pickprotonnode:" + n.key()
+	r := u.r(x+6, y, w-12, h)
+	if u.m.hover == id {
+		u.fillRound(c, th.cardHover, r, ctrlRadius)
+	}
+	u.circleFill(c, th.faint, x+20, y+h/2, 3)
+	u.txt(c, x+34, y+(h-20)/2, w-34-124, 20, n.Name, u.f.f10, th.text)
+	u.textR(c, trf("负载 %d%%", n.Load), u.f.f8, protonLoadColor(n.Load),
+		u.r(x+w-150, y+(h-18)/2, 96, 18))
+	if cur {
+		u.textC(c, "✓", u.f.f10, th.accent, u.r(x+w-46, y, 28, h))
+	}
 	u.addSpot(id, r, true)
 }
 

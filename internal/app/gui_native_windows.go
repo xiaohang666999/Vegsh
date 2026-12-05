@@ -668,11 +668,48 @@ func (u *natUI) action(id string) {
 	case strings.HasPrefix(id, "pickprotonregion:"):
 		cc := strings.TrimPrefix(id, "pickprotonregion:")
 		m.dropOpen = ""
-		if m.set.ProtonRegion != cc {
-			u.mutateSettings(func(s *clientSettings) { s.ProtonRegion = cc })
+		if m.set.ProtonRegion != cc || m.set.ProtonNode != "" {
+			u.mutateSettings(func(s *clientSettings) {
+				s.ProtonRegion = cc
+				// Picking a region (or the automatic row) drops the server
+				// pin: the pin belongs to a country, and "automatic" means
+				// least-loaded within the new scope.
+				s.ProtonNode = ""
+			})
 			// The region shapes only the Proton entry: a live Proton session
 			// re-applies it by reconnecting; with the exit off there is no
 			// entry to move, so saving is the whole job.
+			if u.protonExitActive() && !m.working && !m.connecting {
+				u.doSwitch()
+			}
+		}
+		u.invalidate()
+	case strings.HasPrefix(id, "protoncountry:"):
+		cc := strings.TrimPrefix(id, "protoncountry:")
+		if strings.EqualFold(m.protonExpanded, cc) {
+			m.protonExpanded = ""
+		} else {
+			m.protonExpanded = cc
+			for i, row := range u.protonPopupRows() {
+				if row.kind == protonRowCountry && row.cc == cc {
+					u.protonEnsureRowVisible(i)
+					break
+				}
+			}
+		}
+		u.invalidate()
+	case strings.HasPrefix(id, "pickprotonnode:"):
+		key := strings.TrimPrefix(id, "pickprotonnode:")
+		node, ok := protonNodeByKey(key)
+		if !ok {
+			return
+		}
+		m.dropOpen = ""
+		if m.set.ProtonNode != key || m.set.ProtonRegion != node.ExitCountry {
+			u.mutateSettings(func(s *clientSettings) {
+				s.ProtonNode = key
+				s.ProtonRegion = node.ExitCountry
+			})
 			if u.protonExitActive() && !m.working && !m.connecting {
 				u.doSwitch()
 			}

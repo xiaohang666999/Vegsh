@@ -598,12 +598,12 @@ func (c *protonAPIClient) registerGuestFrom(ctx context.Context, res protonResum
 		}
 		// The consumed verification token (if any) stops here, exactly as in
 		// the Android client: the certificate request below is a different
-	// endpoint and must carry no stale challenge.
+		// endpoint and must carry no stale challenge.
 		c.clearHV()
 		acc := &ProtonGuestAccount{
-			UID:         s2.UID,
-			UserID:      s2.UserID,
-			AccessToken: s2.AccessToken,
+			UID:          s2.UID,
+			UserID:       s2.UserID,
+			AccessToken:  s2.AccessToken,
 			RefreshToken: s2.RefreshToken,
 			RegisteredAt: time.Now().Unix(),
 		}
@@ -805,12 +805,16 @@ func (c *protonAPIClient) fetchFreeServers(ctx context.Context, acc *ProtonGuest
 		}
 	}
 
+	// Least-loaded first: the pool's on-disk order is what every consumer
+	// (the region popup's node rows, the connect candidates) ultimately
+	// shows, and Proton's own Score is secondary to the load the user asked
+	// to sort by.
 	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].Score != nodes[j].Score {
-			return nodes[i].Score < nodes[j].Score
-		}
 		if nodes[i].Load != nodes[j].Load {
 			return nodes[i].Load < nodes[j].Load
+		}
+		if nodes[i].Score != nodes[j].Score {
+			return nodes[i].Score < nodes[j].Score
 		}
 		return nodes[i].Name < nodes[j].Name
 	})
@@ -973,8 +977,8 @@ func openProtonRoute(ctx context.Context, results []cachedEndpoint, run protoRun
 
 	// 3) Direct.
 	return &protonRoute{
-		api:   newProtonAPIClient("", nil, nil),
-		desc:  "直连",
+		api:     newProtonAPIClient("", nil, nil),
+		desc:    "直连",
 		cleanup: func() {},
 	}
 }
@@ -1257,29 +1261,35 @@ func protonCandidates(store *protonStore, region, pin string) []ProtonServerNode
 		seen[k] = true
 		ordered = append(ordered, n)
 	}
-	// Last-good first inside whichever block it belongs to: the store already
-	// sorted the pool by Proton's score, so only the memories reorder.
-	promote := func(pool []ProtonServerNode) []ProtonServerNode {
+	// Least-loaded first inside whichever block it belongs to — auto-select
+	// must land on the emptiest server. The node that last carried a session
+	// wins only as a tie-breaker between equal loads, so a reconnect still
+	// prefers where it left off without ever beating a genuinely emptier
+	// entry; the name breaks the remaining ties deterministically.
+	byLoad := func(pool []ProtonServerNode) []ProtonServerNode {
 		out := make([]ProtonServerNode, 0, len(pool))
 		for _, n := range pool {
-			if n.key() == store.LastGood {
-				out = append(out, n)
-			}
+			out = append(out, n)
 		}
-		for _, n := range pool {
-			if n.key() != store.LastGood {
-				out = append(out, n)
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].Load != out[j].Load {
+				return out[i].Load < out[j].Load
 			}
-		}
+			li, lj := out[i].key() == store.LastGood, out[j].key() == store.LastGood
+			if li != lj {
+				return li
+			}
+			return out[i].Name < out[j].Name
+		})
 		return out
 	}
 	if pinned != nil {
 		add(*pinned)
 	}
-	for _, n := range promote(inRegion) {
+	for _, n := range byLoad(inRegion) {
 		add(n)
 	}
-	for _, n := range promote(abroad) {
+	for _, n := range byLoad(abroad) {
 		add(n)
 	}
 	return ordered

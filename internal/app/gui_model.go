@@ -56,11 +56,14 @@ type natModel struct {
 	vpnExpanded  string // country whose node list is open in the popup
 	vpnPoolBusy  bool
 	vpnPoolNote  string
-	vpnScroll    int  // vpnregion popup scroll (rows)
-	regionScroll int  // Psiphon region popup scroll (rows)
-	protonScroll int  // Proton region popup scroll (rows)
-	vpnProbeBusy bool // latency probe for the cached pool is in flight
-	vpnMeasured  bool // the current pool already carries measured latency
+	vpnScroll    int // vpnregion popup scroll (rows)
+	regionScroll int // Psiphon region popup scroll (rows)
+	protonScroll int // Proton region popup scroll (rows)
+	// protonExpanded is the country whose Proton node list is open in the
+	// region popup — the VPN Gate picker's vpnExpanded for the V3 exit.
+	protonExpanded string
+	vpnProbeBusy   bool // latency probe for the cached pool is in flight
+	vpnMeasured    bool // the current pool already carries measured latency
 	// Progress for the manual test, drawn under the picker header.
 	vpnProbeDone  int
 	vpnProbeTotal int

@@ -275,6 +275,11 @@ func (s *clientSettings) normalize() {
 		s.OpenVPNRegion = ""
 	}
 	s.OpenVPNNode = strings.TrimSpace(s.OpenVPNNode)
+	s.ProtonRegion = strings.ToUpper(strings.TrimSpace(s.ProtonRegion))
+	if len(s.ProtonRegion) != 2 {
+		s.ProtonRegion = ""
+	}
+	s.ProtonNode = strings.TrimSpace(s.ProtonNode)
 	out := s.Starred[:0]
 	for _, e := range s.Starred {
 		if e = strings.TrimSpace(e); e != "" {

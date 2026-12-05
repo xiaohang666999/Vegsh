@@ -211,6 +211,9 @@ func optionsFromState(st clientState) options {
 		opts.protonMode = true
 		opts.protonRegion = st.ProtonRegion
 		opts.protonNode = st.ProtonNode
+		// The settings pin rides along like the OpenVPN one above: a repair
+		// must not rotate off the server the user fixed in the picker.
+		opts.protonNodePin = loadSettings().ProtonNode
 		opts.ipv6 = false
 		opts.family = famV4
 	}

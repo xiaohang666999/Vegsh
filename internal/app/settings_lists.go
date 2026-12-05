@@ -146,6 +146,7 @@ func (s clientSettings) apply(o *options) {
 	o.openvpnRegion = s.OpenVPNRegion
 	o.openvpnNodePin = s.OpenVPNNode
 	o.protonRegion = s.ProtonRegion
+	o.protonNodePin = s.ProtonNode
 	// Mode B: imported Clash proxies become the base outbound. Leaving these
 	// empty in mode A is exactly the previous behaviour.
 	o.connMode = s.ConnMode

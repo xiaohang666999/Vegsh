@@ -366,7 +366,7 @@ func repairProtonOnce(ctx context.Context, st clientState, logf func(string)) (c
 		return clientState{}, false
 	}
 	opts.protonAccount = ens.Account
-	nodes := protonCandidates(&protonStore{Servers: ens.Servers}, opts.protonRegion, "")
+	nodes := protonCandidates(&protonStore{Servers: ens.Servers}, opts.protonRegion, opts.protonNodePin)
 	if len(nodes) == 0 {
 		logf("修复失败：Proton 没有可用节点")
 		return clientState{}, false
