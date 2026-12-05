@@ -207,12 +207,18 @@ func (s *clientSettings) normalize() {
 	// OpenVPN is IPv4-only end to end: VPN Gate hands out v4 relays and mihomo's
 	// openvpn outbound carries no v6 half. Psiphon's exit is likewise v4 in
 	// practice and unverified for v6, so both stacked exits lock the family.
-	// The two exits also replace the same thing, so a file with both on is
-	// resolved to the newer switch.
+	// The exits also replace the same thing, so a file with several on is
+	// resolved to the newest switch: Proton (V3) beats OpenVPN (V2) beats
+	// Psiphon (V1). Proton's free tier hands out an IPv4 tunnel address, so it
+	// locks the family too.
+	if s.Proton {
+		s.OpenVPN = false
+		s.Psiphon = false
+	}
 	if s.OpenVPN {
 		s.Psiphon = false
 	}
-	if s.OpenVPN || s.Psiphon {
+	if s.Proton || s.OpenVPN || s.Psiphon {
 		s.IPFamily = famV4
 	}
 	s.Pin = strings.TrimSpace(s.Pin)

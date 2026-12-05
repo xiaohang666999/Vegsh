@@ -96,6 +96,17 @@ const (
 )
 
 const (
+	// Proton exit (V3): one WireGuard outbound to a Proton free server,
+	// chained behind the base protocol. Group and proxy names must differ,
+	// same as the OpenVPN pair (mihomo rejects a selector that lists itself).
+	mihomoProtonName = "Proton VPN Exit"
+)
+
+const (
+	mihomoProtonGroup = "PROTON"
+)
+
+const (
 	// openvpnHandshakeTimeout is the outbound's own ceiling. mihomo detaches it
 	// from the inbound dial timeout, so a slow public relay still completes the
 	// handshake while the first client request has already given up; the

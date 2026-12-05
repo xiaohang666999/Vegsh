@@ -23,6 +23,13 @@ func (u *natUI) openvpnRegionAnchor() (x, y, w, h float64) {
 	return u.settingsFieldAnchor(exit, 154)
 }
 
+// protonRegionAnchor is the Proton egress dropdown, one exit-toggle below the
+// VPN Gate one in the same card.
+func (u *natUI) protonRegionAnchor() (x, y, w, h float64) {
+	_, _, exit := u.settingsTops()
+	return u.settingsFieldAnchor(exit, 258)
+}
+
 // familyAnchor is the address-family box in the connection card.
 func (u *natUI) familyAnchor() (x, y, w, h float64) {
 	conn, _, _ := u.settingsTops()

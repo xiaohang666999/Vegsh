@@ -40,6 +40,40 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		baseName string
 	)
 	switch {
+	case opts.protonMode:
+		// V3 Proton exit: the final egress is a Proton free WireGuard server
+		// rendered as mihomo's native wireguard outbound, dialled through the
+		// base protocol — the same two-outbound shape as the OpenVPN exit.
+		if outer != nil {
+			return nil, fmt.Errorf("Proton 出口不支持嵌套协议")
+		}
+		if opts.protonNode == nil {
+			return nil, fmt.Errorf("Proton 出口缺少节点")
+		}
+		acct := opts.protonAccount
+		if acct == nil || acct.WGPrivateKeyBase64 == "" {
+			// A health repair rebuilds its options from state.json alone;
+			// the account lives in proton.json, so the render loads it here
+			// rather than forcing every caller to carry it.
+			if s := loadProtonStore(); s.Account != nil {
+				acct = s.Account
+			}
+		}
+		if acct == nil || acct.WGPrivateKeyBase64 == "" {
+			return nil, fmt.Errorf("Proton 账号缺失：请重新注册 Proton 账号")
+		}
+		endpoint := ce.Endpoint
+		if _, _, err := net.SplitHostPort(endpoint); err != nil {
+			endpoint = net.JoinHostPort(endpoint, strconv.Itoa(primaryWarpPorts[0]))
+		}
+		baseName = mihomoName(run)
+		base, err := mihomoProxy(renderOpts, baseName, endpoint, run, opts.mtu, confDNSList(opts))
+		if err != nil {
+			return nil, err
+		}
+		exit := append(mihomoProtonProxy(*acct, *opts.protonNode, nestedMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
+		proxyBody = renderProxiesYAML([][]kv{base, exit})
+		egressName = mihomoProtonName
 	case opts.openvpnMode:
 		// V2 OpenVPN exit: the final egress is a VPN Gate relay rendered as
 		// mihomo's native openvpn outbound, dialled through the base protocol.
@@ -133,13 +167,17 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 	b.WriteString("proxies:\n")
 	b.WriteString(proxyBody)
 	b.WriteString("\nproxy-groups:\n")
-	if opts.openvpnMode {
-		fmt.Fprintf(&b, "  - name: %s\n    type: select\n    proxies:\n      - %s\n", mihomoOpenVPNGroup, egressName)
+	if opts.openvpnMode || opts.protonMode {
+		exitGroup := mihomoOpenVPNGroup
+		if opts.protonMode {
+			exitGroup = mihomoProtonGroup
+		}
+		fmt.Fprintf(&b, "  - name: %s\n    type: select\n    proxies:\n      - %s\n", exitGroup, egressName)
 		b.WriteString("rules:\n")
-		for _, r := range routeRules(opts, mihomoOpenVPNGroup) {
+		for _, r := range routeRules(opts, exitGroup) {
 			fmt.Fprintf(&b, "  - %s\n", r)
 		}
-		fmt.Fprintf(&b, "  - MATCH,%s\n", routingFallback(opts, mihomoOpenVPNGroup))
+		fmt.Fprintf(&b, "  - MATCH,%s\n", routingFallback(opts, exitGroup))
 		return []byte(b.String()), nil
 	}
 	if opts.psiphonMode {

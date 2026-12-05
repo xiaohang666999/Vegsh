@@ -557,6 +557,13 @@ func (u *natUI) vpnExitAvailable() bool {
 	return u.exitAvailable() && u.protoOK(probeOpenVPNProto)
 }
 
+// protonExitAvailable is vpnExitAvailable for the Proton exit: the chained
+// wireguard shape (dialer-proxy under a wireguard outbound) is what has to
+// parse, probe, and carry the handshake.
+func (u *natUI) protonExitAvailable() bool {
+	return u.exitAvailable() && u.protoOK(probeProtonProto)
+}
+
 // psiphonExitActive reports that the running session actually exits through
 // Psiphon: connected, the exit switch on, and a configuration able to stack it.
 // A region change re-applies by reconnecting only in this case; with the switch
@@ -568,4 +575,9 @@ func (u *natUI) psiphonExitActive() bool {
 // openvpnExitActive is psiphonExitActive for the VPN Gate exit.
 func (u *natUI) openvpnExitActive() bool {
 	return u.m.connected && u.m.openvpn && u.vpnExitAvailable()
+}
+
+// protonExitActive is psiphonExitActive for the Proton exit.
+func (u *natUI) protonExitActive() bool {
+	return u.m.connected && u.m.proton && u.protonExitAvailable()
 }

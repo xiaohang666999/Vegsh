@@ -327,6 +327,130 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 	return clientState{}, false
 }
 
+// repairProtonOnce rebuilds a session whose final egress is a Proton free
+// WireGuard server. The Proton entry is the likely fault (its pool churns
+// like any public fleet), so it is rotated first; the underlay endpoint is
+// only rotated when every Proton node fails on it. Mirrors
+// repairOpenVPNOnce — same "exit first, base second" policy, same rule that
+// base endpoints are never marked dead for an exit's failure.
+func repairProtonOnce(ctx context.Context, st clientState, logf func(string)) (clientState, bool) {
+	// Subscription front + Proton exit: rebuild through the subscription
+	// pipeline, which keeps the user's front node and rotates the exit.
+	if st.SubMode {
+		return repairSubscriptionOnce(ctx, optionsFromState(st), logf)
+	}
+	cDir, err := coreDir()
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：无法定位核心目录：%v", err))
+		return clientState{}, false
+	}
+	opts := optionsFromState(st)
+	opts.protonNode = nil
+	bin, err := core.EnsureBinary(cDir, opts.corePath)
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：核心不可用：%v", err))
+		return clientState{}, false
+	}
+	results, run, err := runCachedScan(ctx, opts)
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：无法获取端点列表：%v", err))
+		return clientState{}, false
+	}
+	// The pool refresh is conservative: a repair may prompt for human
+	// verification only when the stored account can no longer carry a
+	// session, and a fresh pool is preferred over a stale one only when the
+	// stored one is gone entirely.
+	ens, err := protonEnsure(ctx, results, run, false, false, logf)
+	if err != nil {
+		logf(fmt.Sprintf("修复失败：Proton 账号/节点不可用：%v", err))
+		return clientState{}, false
+	}
+	opts.protonAccount = ens.Account
+	nodes := protonCandidates(&protonStore{Servers: ens.Servers}, opts.protonRegion, "")
+	if len(nodes) == 0 {
+		logf("修复失败：Proton 没有可用节点")
+		return clientState{}, false
+	}
+	// Anything but the Proton node already in use comes first; the old one is
+	// kept as the last resort so a transient failure does not lose a working
+	// session.
+	if st.ProtonNode != nil {
+		cur := st.ProtonNode.key()
+		var ordered []ProtonServerNode
+		for _, n := range nodes {
+			if n.key() != cur {
+				ordered = append(ordered, n)
+			}
+		}
+		ordered = append(ordered, *st.ProtonNode)
+		nodes = ordered
+	}
+
+	// The current base endpoint gets the first turn (the exit is the
+	// suspect), then the cached alternatives.
+	var bases []cachedEndpoint
+	for _, ce := range results {
+		if ce.Endpoint == st.Endpoint && ce.Working {
+			bases = append(bases, ce)
+			break
+		}
+	}
+	if len(bases) == 0 && st.Endpoint != "" {
+		bases = append(bases, cachedEndpoint{Endpoint: st.Endpoint})
+	}
+	bases = append(bases, nextCandidates(results, map[string]bool{st.Endpoint: true}, connectMaxAttempts)...)
+	if len(bases) == 0 {
+		logf("修复失败：无可用基础端点")
+		return clientState{}, false
+	}
+
+	const maxAttempts = 4
+	attempts := 0
+	for _, ce := range bases {
+		for i := range nodes {
+			if attempts >= maxAttempts || ctx.Err() != nil {
+				return clientState{}, false
+			}
+			if cur, cerr := loadState(); cerr == nil && !cur.Connected {
+				logf("会话已断开，中止修复")
+				return clientState{}, false
+			}
+			attempts++
+			node := nodes[i]
+			opts.protonNode = &node
+			logf(fmt.Sprintf("切换出口 %s，基础端点 %s（第 %d/%d 次）…",
+				node.label(), ce.Endpoint, attempts, maxAttempts))
+			if prev, serr := loadState(); serr == nil {
+				if kerr := stopRecordedCore(prev); kerr != nil {
+					logf(fmt.Sprintf("停止旧核心失败: %v", kerr))
+				}
+			}
+			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, "Proton", nil)
+			if serr != nil {
+				if !strings.Contains(serr.Error(), "base endpoint") {
+					// The Proton entry failed: try the next one. No global
+					// failure memory — the pool is Proton's, not ours, and
+					// the in-run rotation above already moves past it.
+				}
+				logf(fmt.Sprintf("出口 %s 修复失败: %v", node.label(), serr))
+				continue
+			}
+			rememberProtonLastGood(node)
+			if cur, cerr := loadState(); cerr == nil && !cur.Connected {
+				logf("会话已断开，回滚刚启动的核心")
+				rollbackRepair(state, logf)
+				return clientState{}, false
+			}
+			if saveState(state) != nil {
+				logf("状态保存失败")
+			}
+			logf("已切换到 Proton " + node.label())
+			return state, true
+		}
+	}
+	return clientState{}, false
+}
+
 // rollbackRepair undoes a repair that finished after the session it was
 // repairing had been disconnected: stop the core it started and give the host
 // its own proxy back. Everything else startAndVerify did (a written config, a
@@ -386,6 +510,9 @@ func giveUp(logf func(string)) {
 		prev.OpenVPNMode = false
 		prev.OpenVPNRegion = ""
 		prev.OpenVPNNode = nil
+		prev.ProtonMode = false
+		prev.ProtonRegion = ""
+		prev.ProtonNode = nil
 		_ = saveState(prev)
 	}
 	logf("已断开：请重新点击连接（会重新扫描端点）")

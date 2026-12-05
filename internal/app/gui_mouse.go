@@ -170,6 +170,8 @@ func (u *natUI) dropSpotOpen(id string) bool {
 		return id == "drop:vpnregion" || strings.HasPrefix(id, "pickvpnregion:") ||
 			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:") ||
 			id == "vpnrefresh" || id == "vpnprobe"
+	case "protonregion":
+		return id == "drop:protonregion" || strings.HasPrefix(id, "pickprotonregion:")
 	case "proto":
 		return id == "drop:proto" || strings.HasPrefix(id, "proto:")
 	case "homenode":
@@ -295,6 +297,8 @@ func (u *natUI) pickerRowSpot(id string) bool {
 	case "vpnregion":
 		return strings.HasPrefix(id, "pickvpnregion:") ||
 			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:")
+	case "protonregion":
+		return strings.HasPrefix(id, "pickprotonregion:")
 	}
 	return false
 }
@@ -308,6 +312,8 @@ func (u *natUI) pickerScroll() (scroll *int, max int) {
 		scroll, max = &u.m.regionScroll, 1+len(currentPsiphonRegions())-regionPopupRows
 	case "vpnregion":
 		scroll, max = &u.m.vpnScroll, len(u.vpnPopupRows())-vpnRegionPopupRows
+	case "protonregion":
+		scroll, max = &u.m.protonScroll, 1+len(protonRegionCountries())-protonRegionPopupRows
 	}
 	if max < 0 {
 		max = 0
@@ -484,6 +490,23 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 		}
 		if u.m.regionScroll > max {
 			u.m.regionScroll = max
+		}
+		u.invalidate()
+		return
+	}
+	// The Proton region popup scrolls the same way: the stored pool's country
+	// list can be longer than the field-and-frame gap.
+	if u.m.dropOpen == "protonregion" {
+		max := 1 + len(protonRegionCountries()) - protonRegionPopupRows
+		if max < 0 {
+			max = 0
+		}
+		u.m.protonScroll -= delta / 40
+		if u.m.protonScroll < 0 {
+			u.m.protonScroll = 0
+		}
+		if u.m.protonScroll > max {
+			u.m.protonScroll = max
 		}
 		u.invalidate()
 		return

@@ -132,6 +132,8 @@ var (
 		{"", "psiphon-exe", "PATH", "path to the Psiphon executable (else PSIPHON_EXE env or <coreDir>/psiphon.exe)"},
 		{"", "openvpn", "", "OpenVPN exit (V2): chain a VPN Gate relay behind the base protocol (IPv4 only; wins over --psiphon)"},
 		{"", "openvpn-region", "ISO", "preferred VPN Gate exit country (ISO alpha-2, empty = fastest reachable node)"},
+		{"", "proton", "", "Proton exit (V3): chain a Proton free WireGuard server behind the base protocol (wins over --openvpn/--psiphon)"},
+		{"", "proton-region", "ISO", "preferred Proton exit country (ISO alpha-2, empty = auto by Proton score)"},
 		{"", "top", "N", "reserved: number of top endpoints to keep in the cache"},
 	}}
 )

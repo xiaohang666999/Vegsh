@@ -249,6 +249,13 @@ func runConnectInner(ctx context.Context, opts options) error {
 	if opts.connMode == "subscription" {
 		return runConnectSubscription(ctx, opts)
 	}
+	// V3 Proton exit: same two-axis shape, exit is a Proton free WireGuard
+	// server rendered as mihomo's wireguard outbound chained behind the base.
+	// Checked before OpenVPN so an explicit --proton wins when both flags
+	// somehow arrive, matching the settings file's precedence.
+	if opts.protonMode {
+		return runConnectProton(ctx, opts)
+	}
 	// V2 OpenVPN exit: same two-axis shape as Psiphon (base protocol carries the
 	// exit's dials), but the exit is mihomo's native openvpn outbound instead of
 	// an external SOCKS sidecar, so it has its own node pool and verification.

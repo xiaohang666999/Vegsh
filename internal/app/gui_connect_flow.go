@@ -47,11 +47,15 @@ func (u *natUI) connectAsync() {
 	// - one half-dead endpoint then fails the whole connect (and every
 	// protocol's best going half-dead looks like "nothing connects").
 	o.pick = m.pin
-	// Psiphon / OpenVPN are orthogonal exit switches, never protocols, and are
-	// mutually exclusive: V2 wins when both somehow arrive set. In WARP mode
-	// they need a plain WG/AWG/MASQUE underlay; in subscription mode the
-	// imported node is the underlay, so the leftover proto must not veto them.
+	// Psiphon / OpenVPN / Proton are orthogonal exit switches, never protocols,
+	// and are mutually exclusive: V3 (Proton) wins when several somehow arrive
+	// set, then V2. In WARP mode they need a plain WG/AWG/MASQUE underlay; in
+	// subscription mode the imported node is the underlay, so the leftover
+	// proto must not veto them.
 	switch {
+	case m.proton && u.exitOK():
+		o.protonMode = true
+		o.protonRegion = m.set.ProtonRegion
 	case m.openvpn && u.exitOK():
 		o.openvpnMode = true
 		o.openvpnRegion = m.set.OpenVPNRegion
@@ -152,6 +156,11 @@ func (u *natUI) connectAsync() {
 	go func() {
 		connectStage = u.connectStageHook
 		defer func() { connectStage = nil }()
+		// The Proton registration inside the pipeline raises human-verification
+		// challenges; route them to the in-app WebView2 dialog for the whole
+		// connect, exactly like the stage hook.
+		protonHVPrompt = u.showProtonVerifyDialog
+		defer func() { protonHVPrompt = nil }()
 		err := runConnectCmd(ctx, o)
 		_ = pw.Close()
 		cancel()

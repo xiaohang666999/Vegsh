@@ -81,6 +81,23 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 
 	egress := base
 	switch {
+	case opts.protonMode && opts.protonNode != nil:
+		// V3 Proton exit in subscription mode: the imported front node is the
+		// underlay, the Proton WireGuard outbound rides it via dialer-proxy —
+		// the same shape as the OpenVPN case below.
+		acct := opts.protonAccount
+		if acct == nil || acct.WGPrivateKeyBase64 == "" {
+			if s := loadProtonStore(); s.Account != nil {
+				acct = s.Account
+			}
+		}
+		if acct == nil || acct.WGPrivateKeyBase64 == "" {
+			return nil, fmt.Errorf("订阅模式的 Proton 出口缺少账号：请先注册 Proton 账号")
+		}
+		exit := append(mihomoProtonProxy(*acct, *opts.protonNode, nestedMTU(opts.mtu)),
+			kv{"dialer-proxy", quoted(base)})
+		writeYAML(&b, exit, "  ", "- ")
+		egress = mihomoProtonName
 	case opts.openvpnMode && opts.openvpnNode != nil:
 		profile, perr := parseOVPNProfile(opts.openvpnNode.Profile)
 		if perr != nil {

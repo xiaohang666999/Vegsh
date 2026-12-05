@@ -150,6 +150,20 @@ type options struct {
 	// slow beats nothing.
 	openvpnAcceptSlow bool
 
+	// Proton exit (V3): a Proton free WireGuard server chained behind the
+	// base protocol via dialer-proxy. protonNode/protonAccount are filled by
+	// the connect pipeline (or restored from state by the health guard);
+	// protonRegion is the ISO alpha-2 preference ("" = auto, Proton's own
+	// score order wins). protonForceServers makes the ensure refetch the pool
+	// even while fresh — the retry pass after every combination failed must
+	// not re-pick the same stale list.
+	protonMode         bool
+	protonRegion       string
+	protonNodePin      string
+	protonNode         *ProtonServerNode
+	protonAccount      *ProtonGuestAccount
+	protonForceServers bool
+
 	// skipAvailabilityCheck is the settings page's "连接时验证节点可用性"
 	// switch, inverted: with it set, a connect skips the whole data-plane
 	// availability gate — the round-trip, the throughput probe and every

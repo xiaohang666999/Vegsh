@@ -15,6 +15,7 @@ func (u *natUI) persistSession() {
 	m.set.Pin = m.pin
 	m.set.Psiphon = m.psiphon
 	m.set.OpenVPN = m.openvpn
+	m.set.Proton = m.proton
 	m.set.OuterProto = m.outerProto
 	m.set.InnerProto = m.innerProto
 	if err := saveSettings(m.set); err != nil {

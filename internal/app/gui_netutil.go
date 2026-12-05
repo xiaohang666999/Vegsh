@@ -266,6 +266,13 @@ func (u *natUI) displayIP() string {
 // carrier until the next probe corrects it.
 func (u *natUI) displayGeo() (cc, city string) {
 	if u.m.connected {
+		// The Proton entry carries its own exit country; prefer it over the
+		// stored geo for the same reason as the OpenVPN relay above.
+		if u.m.status.ProtonMode && u.m.status.ProtonNode != nil {
+			if ncc := strings.ToUpper(strings.TrimSpace(u.m.status.ProtonNode.ExitCountry)); ncc != "" {
+				return ncc, u.m.status.NodeCity
+			}
+		}
 		if u.m.status.OpenVPNMode && u.m.status.OpenVPNNode != nil {
 			if ncc := strings.ToUpper(strings.TrimSpace(u.m.status.OpenVPNNode.CountryShort)); ncc != "" {
 				return ncc, u.m.status.NodeCity

@@ -203,6 +203,17 @@ func optionsFromState(st clientState) options {
 		opts.ipv6 = false
 		opts.family = famV4
 	}
+	// A Proton session must come back as the SAME kind of session: without
+	// the exit descriptor a repair would rebuild the bare underlay and
+	// silently drop the Proton hop. The account itself lives in proton.json
+	// and is re-loaded by the render.
+	if st.ProtonMode {
+		opts.protonMode = true
+		opts.protonRegion = st.ProtonRegion
+		opts.protonNode = st.ProtonNode
+		opts.ipv6 = false
+		opts.family = famV4
+	}
 	return opts
 }
 

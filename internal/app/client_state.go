@@ -109,6 +109,13 @@ type clientState struct {
 	OpenVPNMode   bool         `json:"openvpn_mode,omitempty"`
 	OpenVPNRegion string       `json:"openvpn_region,omitempty"`
 	OpenVPNNode   *vpnGateNode `json:"openvpn_node,omitempty"`
+	// Proton exit (V3): the Proton free server this session exits through.
+	// The node is self-contained (entry IP + X25519 key), and the guest
+	// account lives in proton.json, so a guard repair re-renders the tunnel
+	// from state alone.
+	ProtonMode   bool              `json:"proton_mode,omitempty"`
+	ProtonRegion string            `json:"proton_region,omitempty"`
+	ProtonNode   *ProtonServerNode `json:"proton_node,omitempty"`
 	// SubMode marks a subscription (mode B) session. A repair rebuilds the
 	// session from state.json alone, and without this flag it would render a
 	// WARP config for a session whose whole point is not using WARP.

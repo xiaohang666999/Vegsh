@@ -60,18 +60,50 @@ func (u *natUI) paintSetExit(c *walk.Canvas, x, y, w float64) {
 	// does not need the OpenVPN switch to be on.
 	u.paintOpenVPNRegionDropdownSmall(c, vx, vy, vw, vh, ovpnOK)
 
-	u.rowToggle(c, x, cy+208, w, "set:autostart", tr("开机自动启动"),
+	// V3: a Proton free WireGuard entry chained behind the base protocol. The
+	// account row registers (or refreshes) the guest account in place — the
+	// registration's human-verification challenge opens the in-app dialog.
+	protonOK := u.protonExitAvailable()
+	protonSub := tr("经 Proton 免费节点出站（仅 IPv4）")
+	if !protonOK {
+		switch {
+		case !v6OK:
+			protonSub = tr("仅 IPv6 下不可用：Proton 免费节点只有 IPv4")
+		case !u.exitOK():
+			protonSub = tr("链式协议（双层隧道）下不可叠加 Proton")
+		default:
+			protonSub = tr("当前核心不支持 Proton 链式出口")
+		}
+	}
+	u.rowToggle(c, x, cy+208, w, "proton", tr("Proton VPN 出口"), protonSub, u.m.proton, protonOK)
+	u.txt(c, x+16, cy+264, 120, 20, tr("出口地区"), u.f.f10, th.text)
+	px, py, pw, ph := u.protonRegionAnchor()
+	u.paintProtonRegionDropdownSmall(c, px, py, pw, ph, protonOK)
+
+	// The account row: status on the left, one action on the right. The
+	// register/refresh work runs off-thread; a human-verification challenge
+	// raises the WebView2 dialog and the pipeline resumes when the user
+	// finishes it.
+	u.txt(c, x+16, cy+313, 180, 18, tr("Proton 账号"), u.f.f10, th.text)
+	u.txt(c, x+16, cy+333, w-140, 14, protonStoreStatus(), u.f.f8, th.dim)
+	acctLabel := tr("注册")
+	if protonAccountFresh(loadProtonStore().Account) {
+		acctLabel = tr("刷新账号")
+	}
+	u.button(c, x+w-16-96, cy+316, 96, 26, "protonreg", acctLabel, false, !u.m.working)
+
+	u.rowToggle(c, x, cy+366, w, "set:autostart", tr("开机自动启动"),
 		tr("写入当前用户的启动项"), s.AutoStart, true)
-	u.rowToggle(c, x, cy+262, w, "set:autoconnect", tr("启动后自动连接"),
+	u.rowToggle(c, x, cy+420, w, "set:autoconnect", tr("启动后自动连接"),
 		tr("程序启动即连接上次的协议"), s.AutoConnect, true)
 
 	switch {
 	case s.CaptureMode == captureTun && !core.IsElevated():
-		u.txt(c, x+16, cy+316, w-32, 18, tr("TUN 需要管理员权限：请以管理员身份重新运行"), u.f.f9, th.warn)
+		u.txt(c, x+16, cy+474, w-32, 18, tr("TUN 需要管理员权限：请以管理员身份重新运行"), u.f.f9, th.warn)
 	case u.m.setDirty:
-		u.txt(c, x+16, cy+316, w-32, 18, tr("有改动：重新连接后生效"), u.f.f9, th.warn)
+		u.txt(c, x+16, cy+474, w-32, 18, tr("有改动：重新连接后生效"), u.f.f9, th.warn)
 	default:
-		u.txt(c, x+16, cy+316, w-32, 18, tr("端口、地址族与接管方式在下次连接时生效"), u.f.f8, th.faint)
+		u.txt(c, x+16, cy+474, w-32, 18, tr("端口、地址族与接管方式在下次连接时生效"), u.f.f8, th.faint)
 	}
 }
 

@@ -24,6 +24,12 @@ import (
 // appends it explicitly.
 const probeOpenVPNProto = "openvpn"
 
+// probeProtonProto is the capability name for the Proton exit: not the
+// wireguard type itself (the base already probes that) but the chained shape —
+// a wireguard outbound whose dialer-proxy points at the base, which is what
+// carries the Proton handshake's UDP through the underlay.
+const probeProtonProto = "proton"
+
 // probePEMCredentials builds one throwaway self-signed pair. The OpenVPN
 // outbound parses ca/cert/key while loading the config (`mihomo -t`), so the
 // probe needs real PEM, not placeholders; a one-hour leaf under its own CA is
@@ -166,6 +172,25 @@ func probeYAML(proto string) (string, error) {
 		b.WriteString("rules:\n  - MATCH,PROBE\n")
 		return b.String(), nil
 
+	case probeProtonProto:
+		// Exactly the connect render: base outbound, then a Proton-shaped
+		// wireguard outbound chained onto it with dialer-proxy. The inner
+		// key/IP pair is throwaway but the field set matches
+		// mihomoProtonProxy, so a core that cannot parse the real render
+		// fails here instead of at connect time.
+		var b strings.Builder
+		b.WriteString("proxies:\n  - name: \"PROBE BASE\"\n    type: wireguard\n")
+		b.WriteString("    private-key: " + probeWGPrivateKey + "\n    ip: 172.16.0.2\n")
+		b.WriteString(wgPeer("    "))
+		b.WriteString("    mtu: 1280\n    udp: true\n")
+		b.WriteString("  - name: \"PROBE PROTON\"\n    type: wireguard\n")
+		b.WriteString("    private-key: " + probeWGPrivateKey + "\n    ip: 10.2.0.2\n")
+		b.WriteString(wgPeer("    "))
+		b.WriteString("    mtu: 1280\n    udp: true\n")
+		b.WriteString("    dialer-proxy: \"PROBE BASE\"\n")
+		b.WriteString("rules:\n  - MATCH,PROBE PROTON\n")
+		return b.String(), nil
+
 	case probeOpenVPNProto:
 		// Exactly the connect render: base outbound, then an openvpn outbound
 		// chained onto it with dialer-proxy and the same field set.
@@ -275,6 +300,7 @@ func probeCoreCapabilities(bin, workDir string) (version string, supported map[s
 		names = append(names, r.name)
 	}
 	names = append(names, probeOpenVPNProto)
+	names = append(names, probeProtonProto)
 	for _, name := range names {
 		yaml, err := probeYAML(name)
 		if err != nil {

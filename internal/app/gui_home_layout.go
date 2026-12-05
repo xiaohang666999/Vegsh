@@ -458,7 +458,9 @@ func (u *natUI) paintHomeHints(c *walk.Canvas, g homeGeo) {
 		mode = tr("订阅模式")
 	}
 	exit := tr("直连")
-	if u.m.openvpn {
+	if u.m.proton {
+		exit = "Proton"
+	} else if u.m.openvpn {
 		exit = "VPN Gate"
 	} else if u.m.psiphon {
 		exit = "Psiphon"

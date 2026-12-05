@@ -26,6 +26,10 @@ type clientSettings struct {
 	// base protocol. Mutually exclusive with Psiphon — both replace the final
 	// exit, and a session can only land in one place.
 	OpenVPN bool `json:"openvpn"`
+	// Proton is the V3 egress switch: a Proton free WireGuard server chained
+	// behind the base protocol. Mutually exclusive with the other two exits
+	// (normalize resolves a file carrying several down to the newest switch).
+	Proton bool `json:"proton,omitempty"`
 	// AutoRepair is the settings page's "数据面守护" switch: it controls whether
 	// a live session may be repaired (rotate the endpoint, restart Psiphon, or
 	// swap a VPN Gate relay) after its data plane fails. The GUI still probes
@@ -40,6 +44,9 @@ type clientSettings struct {
 	// OpenVPNRegion is the preferred VPN Gate exit country (ISO alpha-2, upper
 	// case). Empty means "automatic" — the fastest reachable node wins.
 	OpenVPNRegion string `json:"openvpn_region"`
+	// ProtonRegion is the preferred Proton exit country (ISO alpha-2, upper
+	// case). Empty means "automatic" — Proton's own score order wins.
+	ProtonRegion string `json:"proton_region,omitempty"`
 	// OpenVPNNode pins one relay inside that country (country-ip-port, the same
 	// id the picker shows). Empty means "auto": the connect picks by latency.
 	OpenVPNNode string `json:"openvpn_node"`

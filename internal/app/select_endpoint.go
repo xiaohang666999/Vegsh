@@ -148,13 +148,24 @@ func (s clientState) sessionLabel() string {
 	if s.OpenVPNMode {
 		label += "-OpenVPN"
 	}
+	if s.ProtonMode {
+		label += "-Proton"
+	}
 	return label
 }
 
-// relayRow is the VPN Gate relay in host:port (country) form, or "" for a
-// session without an OpenVPN exit. It is a helper because status prints the
+// relayRow is the exit node in host:port (country) form — the VPN Gate relay
+// for an OpenVPN session, the Proton entry for a Proton session — or "" for a
+// session without a stacked exit. It is a helper because status prints the
 // relay in both of its layouts.
 func relayRow(s clientState) string {
+	if s.ProtonMode && s.ProtonNode != nil {
+		id := s.ProtonNode.label()
+		if s.ProtonNode.ExitCountry != "" {
+			id += " (" + s.ProtonNode.ExitCountry + ")"
+		}
+		return id
+	}
 	if !s.OpenVPNMode || s.OpenVPNNode == nil {
 		return ""
 	}
@@ -181,6 +192,9 @@ func (s clientState) statusLine() string {
 	}
 	if s.OpenVPNMode && s.OpenVPNNode != nil {
 		parts = append(parts, "relay="+s.OpenVPNNode.id())
+	}
+	if s.ProtonMode && s.ProtonNode != nil {
+		parts = append(parts, "relay="+s.ProtonNode.label())
 	}
 	if s.Country != "" {
 		parts = append(parts, "country="+s.Country)

@@ -429,6 +429,7 @@ func (u *natUI) syncSessionFromSettings() {
 	u.m.pin = s.Pin
 	u.m.psiphon = s.Psiphon
 	u.m.openvpn = s.OpenVPN
+	u.m.proton = s.Proton
 	u.m.outerProto = s.OuterProto
 	u.m.innerProto = s.InnerProto
 	u.invalidate()

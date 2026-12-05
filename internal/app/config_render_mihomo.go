@@ -147,6 +147,43 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 	)
 }
 
+// mihomoProtonProxy renders one Proton free WireGuard server as a native
+// wireguard outbound: Proton's X25519 key pair (derived from the guest
+// account's Ed25519 seed), the entry IP:51820 endpoint, and the 10.2.0.2
+// tunnel address Proton hands its clients. The caller appends dialer-proxy
+// so the WG handshake itself rides the base protocol — mihomo's WireGuard
+// bind dials through the outbound's chained dialer, which is what makes the
+// WARP → Proton double tunnel work exactly like the Android client's.
+func mihomoProtonProxy(acct ProtonGuestAccount, node ProtonServerNode, capMTU int) []kv {
+	port := node.Port
+	if port <= 0 {
+		port = protonDefaultWGPort
+	}
+	mtu := 1280
+	if capMTU > 0 && capMTU < mtu {
+		// The inner WG packet is UDP inside the base tunnel; never above the
+		// underlay's own budget (same rule as the nested chain render).
+		mtu = capMTU
+	}
+	peer := []kv{
+		{"server", node.EntryIP},
+		{"port", port},
+		{"public-key", node.X25519PublicKey},
+		{"allowed-ips", allowedIPsList(famV4)},
+		{"persistent-keepalive", keepalive},
+	}
+	out := []kv{
+		{k: "name", v: quoted(mihomoProtonName)},
+		{k: "type", v: "wireguard"},
+		{k: "private-key", v: acct.WGPrivateKeyBase64},
+		{k: "ip", v: protonTunnelIPv4},
+		{k: "peers", v: [][]kv{peer}},
+		{k: "mtu", v: mtu},
+		{k: "udp", v: true},
+	}
+	return out
+}
+
 func normalizeOVPNProfile(p ovpnProfile) ovpnProfile {
 	if p.Dev == "" {
 		p.Dev = "tun"

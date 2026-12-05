@@ -46,6 +46,7 @@ type natModel struct {
 	innerProto string // WARP-in-WARP inner tunnel (wg|awg)
 	psiphon    bool   // Psiphon exit switch: base protocol + Psiphon (never for chained protocols)
 	openvpn    bool   // OpenVPN (VPN Gate) exit switch; mutually exclusive with Psiphon
+	proton     bool   // Proton exit switch; mutually exclusive with the other two exits
 	// vpnCountries is the VPN Gate pool grouped by country, for the OpenVPN
 	// region dropdown. It is derived from the cached node list, so the popup
 	// never offers a country with no node behind it. vpnNodes keeps the full
@@ -57,6 +58,7 @@ type natModel struct {
 	vpnPoolNote  string
 	vpnScroll    int  // vpnregion popup scroll (rows)
 	regionScroll int  // Psiphon region popup scroll (rows)
+	protonScroll int  // Proton region popup scroll (rows)
 	vpnProbeBusy bool // latency probe for the cached pool is in flight
 	vpnMeasured  bool // the current pool already carries measured latency
 	// Progress for the manual test, drawn under the picker header.

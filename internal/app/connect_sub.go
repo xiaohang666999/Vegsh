@@ -80,6 +80,9 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 	if opts.openvpnMode {
 		label = "订阅+VPN Gate"
 	}
+	if opts.protonMode {
+		label = "订阅+Proton"
+	}
 	stageMsg(fmt.Sprintf("[%s] 前置节点 %s", label, opts.activeProxy))
 	stageMsg(fmt.Sprintf("[%s] 开始连接（不使用 WARP）…", label))
 
@@ -157,6 +160,58 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 			ensureSessionGuard(state, opts.followDataGuardSetting)
 		}
 		return nil
+	case opts.protonMode:
+		// Same contract as the OpenVPN branch below: subscription mode has no
+		// WARP pipeline, so the account/pool ensure runs here and the node
+		// list is consulted directly. The render then chains the Proton
+		// WireGuard outbound behind the imported front node (subconfig's
+		// proton case).
+		ens, eerr := protonEnsure(ctx, nil, protoRun{}, false, opts.protonForceServers, stageMsg)
+		if eerr != nil {
+			return eerr
+		}
+		opts.protonAccount = ens.Account
+		nodes := protonCandidates(&protonStore{Servers: ens.Servers}, opts.protonRegion, opts.protonNodePin)
+		if len(nodes) == 0 {
+			return fmt.Errorf("订阅模式的 Proton 出口没有可用节点")
+		}
+		stageMsg(fmt.Sprintf("[%s] 出口候选：%d 个 Proton 节点", label, len(nodes)))
+		var lastErr error
+		for i := range nodes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			node := nodes[i]
+			opts.protonNode = &node
+			stageMsg(fmt.Sprintf("[%s] 前置 %s + Proton 出口 %s（%d/%d）…",
+				label, opts.activeProxy, node.label(), i+1, len(nodes)))
+			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, label, nil)
+			if serr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if localCoreError(serr) {
+					return fmt.Errorf("本地内核无法启动：%v（请关闭占用同一端口的其它代理客户端后重试）", serr)
+				}
+				lastErr = serr
+				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("Proton 出口 %s: %v", node.label(), serr)))
+				continue
+			}
+			rememberProtonLastGood(node)
+			state.SubMode = true
+			if err := saveState(state); err != nil {
+				fmt.Fprintln(os.Stderr, errPal.warn("state not persisted: "+err.Error()))
+			}
+			stageMsg(fmt.Sprintf("[%s] 连接成功（前置 = 订阅节点，出口 = Proton %s）", label, node.ExitCountry))
+			if !opts.noGuard {
+				ensureSessionGuard(state, opts.followDataGuardSetting)
+			}
+			return nil
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("没有可用的 Proton 节点")
+		}
+		return fmt.Errorf("订阅模式的 Proton 出口全部失败: %w", lastErr)
 	case opts.openvpnMode:
 		// Subscription mode has no WARP pipeline to pick a relay for us: the
 		// caller only sets the switch, so the pool has to be consulted here.

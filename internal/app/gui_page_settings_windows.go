@@ -19,7 +19,9 @@ const (
 )
 
 const (
-	setExitH = 392.0
+	// setExitH grew by 158 with the V3 Proton block (toggle + region + the
+	// account row): the card now stacks three exits before the startup rows.
+	setExitH = 550.0
 )
 
 const (

@@ -14,7 +14,7 @@
 #
 set -euo pipefail
 
-VERSION="${VERSION:-1.0.2611.01}"
+VERSION="${VERSION:-1.0.2612.01}"
 BUILD_STAMP="${BUILD_STAMP:-$(date +%Y%m%d-%H%M)}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-"$REPO_ROOT/dist"}"
@@ -98,7 +98,7 @@ rsrc -ico "$REPO_ROOT/logo.ico" -manifest "$REPO_ROOT/app.manifest" -o "$SYSO_FI
 echo "[5/6] building vegsh.exe ($VERSION / $BUILD_STAMP)..."
 mkdir -p "$(dirname "$EXE_OUT")"
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
-  -ldflags "-s -w -H windowsgui -X app.version=$VERSION -X app.windowsGUIBuild=1 -X app.buildStamp=$BUILD_STAMP" \
+  -ldflags "-s -w -H windowsgui -X vegsh/internal/app.version=$VERSION -X vegsh/internal/app.windowsGUIBuild=1 -X vegsh/internal/app.buildStamp=$BUILD_STAMP" \
   -o "$EXE_OUT" ./cmd/vegsh || die "go build failed"
 require_file "$EXE_OUT" "vegsh.exe" 1048576
 

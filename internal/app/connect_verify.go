@@ -205,12 +205,17 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 			return clientState{}, err
 		}
 	}
-	// The chained openvpn outbound handshakes lazily on its first dial and
-	// outlives the inbound's 5s dial timeout, so the tunnel is warmed up with
-	// repeated requests before verifyTunnel judges it. A relay that cannot link
-	// within the window is a dead candidate, not a slow one.
-	if opts.openvpnMode {
-		stageMsg(fmt.Sprintf("[%s] 预热 OpenVPN 中继（握手窗口 %s）…", label, openvpnWarmupWindow))
+	// The chained openvpn/wireguard exit handshakes lazily on its first dial
+	// and outlives the inbound's 5s dial timeout, so the tunnel is warmed up
+	// with repeated requests before verifyTunnel judges it. A relay (or a
+	// Proton entry) that cannot link within the window is a dead candidate,
+	// not a slow one.
+	if opts.openvpnMode || opts.protonMode {
+		warmKind := "OpenVPN 中继"
+		if opts.protonMode {
+			warmKind = "Proton 隧道"
+		}
+		stageMsg(fmt.Sprintf("[%s] 预热%s（握手窗口 %s）…", label, warmKind, openvpnWarmupWindow))
 		warmCtx, cancelWarm := context.WithCancel(ctx)
 		// Both select arms return or continue past this block; without a defer
 		// the watcher's context stayed live on the success path (and on the
@@ -218,7 +223,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		defer cancelWarm()
 		fatalCh, stopWatch := watchOpenVPNLogs(warmCtx, opts.apiPort)
 		warmDone := make(chan error, 1)
-		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, label) }()
+		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, label, warmKind) }()
 		select {
 		case werr := <-warmDone:
 			stopWatch()
@@ -330,7 +335,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// different country: seeding the carrier geo is exactly what makes the
 	// flag show US first and GB later. Leave those fields to the exit probe.
 	country, colo, city := ce.Country, ce.Colo, ce.NodeCity
-	if opts.psiphonMode || opts.openvpnMode {
+	if opts.psiphonMode || opts.openvpnMode || opts.protonMode {
 		country, colo, city = "", "", ""
 	}
 	state := clientState{
@@ -374,6 +379,20 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		state.OpenVPNRegion = opts.openvpnRegion
 		state.OpenVPNNode = &node
 		if cc := strings.ToUpper(node.CountryShort); cc != "" {
+			state.Country = cc
+		}
+		state.Colo = ""
+		state.NodeCity = ""
+	}
+	// Same descriptor contract for the Proton exit: health repair rebuilds
+	// from state.json alone, and the node carries the exit's own country —
+	// never the WARP carrier's.
+	if opts.protonMode && opts.protonNode != nil {
+		node := *opts.protonNode
+		state.ProtonMode = true
+		state.ProtonRegion = opts.protonRegion
+		state.ProtonNode = &node
+		if cc := strings.ToUpper(node.ExitCountry); cc != "" {
 			state.Country = cc
 		}
 		state.Colo = ""

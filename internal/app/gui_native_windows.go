@@ -426,10 +426,11 @@ func (u *natUI) action(id string) {
 			return
 		}
 		m.psiphon = !m.psiphon
-		// The two exits replace the same thing; enabling one turns the other
-		// off instead of letting a file/UI carry both.
+		// The exits replace the same thing; enabling one turns the others
+		// off instead of letting a file/UI carry two.
 		if m.psiphon {
 			m.openvpn = false
+			m.proton = false
 			// The stacked exit is v4-only. Clamp the live family now:
 			// saveSettings normalizes a copy, so without this the in-memory
 			// selector would keep offering a v6 the session cannot carry.
@@ -454,6 +455,7 @@ func (u *natUI) action(id string) {
 		m.openvpn = !m.openvpn
 		if m.openvpn {
 			m.psiphon = false
+			m.proton = false
 			// VPN Gate is v4 end to end; clamp the family like Psiphon does.
 			if m.set.IPFamily != famV4 {
 				m.pin = ""
@@ -472,7 +474,32 @@ func (u *natUI) action(id string) {
 		if m.connected && !m.working && !m.connecting {
 			u.doSwitch()
 		}
-	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
+	case id == "proton":
+		if !u.exitOK() || !u.exitV6OK() {
+			return
+		}
+		m.proton = !m.proton
+		if m.proton {
+			// The exits replace the same thing: one on turns the rest off.
+			m.psiphon = false
+			m.openvpn = false
+			// Proton's free tier hands out an IPv4 tunnel address; clamp the
+			// family like the other two stacked exits do.
+			if m.set.IPFamily != famV4 {
+				m.pin = ""
+				u.mutateSettings(func(s *clientSettings) {
+					s.IPFamily = famV4
+					s.Pin = ""
+				})
+			}
+		}
+		u.invalidate()
+		if m.connected && !m.working && !m.connecting {
+			u.doSwitch()
+		}
+	case id == "protonreg":
+		u.protonRegisterAsync()
+	case id == "drop:region", id == "drop:vpnregion", id == "drop:protonregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
 		which := strings.TrimPrefix(id, "drop:")
 		if which == "connmode" && u.endpointTestBusy() {
 			return
@@ -486,6 +513,9 @@ func (u *natUI) action(id string) {
 				// Opening the picker never refreshes the pool and never runs a
 				// TCP probe. Both actions are triggered only by their buttons.
 				u.loadVPNGateCacheOnly()
+			}
+			if which == "protonregion" {
+				m.protonScroll = 0
 			}
 			if which == "region" {
 				m.regionScroll = 0
@@ -635,6 +665,19 @@ func (u *natUI) action(id string) {
 			}
 		}
 		u.invalidate()
+	case strings.HasPrefix(id, "pickprotonregion:"):
+		cc := strings.TrimPrefix(id, "pickprotonregion:")
+		m.dropOpen = ""
+		if m.set.ProtonRegion != cc {
+			u.mutateSettings(func(s *clientSettings) { s.ProtonRegion = cc })
+			// The region shapes only the Proton entry: a live Proton session
+			// re-applies it by reconnecting; with the exit off there is no
+			// entry to move, so saving is the whole job.
+			if u.protonExitActive() && !m.working && !m.connecting {
+				u.doSwitch()
+			}
+		}
+		u.invalidate()
 	case strings.HasPrefix(id, "pickregion:"):
 		cc := strings.TrimPrefix(id, "pickregion:")
 		m.dropOpen = ""
@@ -656,7 +699,7 @@ func (u *natUI) action(id string) {
 			return
 		}
 		if f != famV4 && !u.familyV6OK() {
-			if m.psiphon || m.openvpn {
+			if m.psiphon || m.openvpn || m.proton {
 				u.addLog(tr("叠加出口仅支持 IPv4：请先关闭出口"), true)
 			} else {
 				u.addLog(trf("%s 不支持 IPv6：请先切换协议", protoDisplayName(m.proto)), true)

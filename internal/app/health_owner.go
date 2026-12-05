@@ -239,6 +239,26 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 		if !currentHealthGuardRepairEnabled(opts) {
 			continue
 		}
+		// A Proton session is repaired by rotating the Proton entry, not the
+		// underlay: the entry pool is what churns, and a bare WARP re-connect
+		// would silently drop the Proton hop the user chose.
+		if st.ProtonMode {
+			if fe := ctx.Err(); fe != nil {
+				return nil
+			}
+			logf("数据面无响应（Proton 出口失效）：正在更换 Proton 出口节点…")
+			if _, ok := repairProtonOnce(ctx, st, logf); ok {
+				fails = 0
+				continue
+			}
+			if done, derr := loadState(); derr == nil && !done.Connected {
+				logf("会话已由用户断开，退出守护")
+				return nil
+			}
+			logf("没有可用的 Proton 节点，结束会话")
+			giveUp(logf)
+			return nil
+		}
 		// An OpenVPN session is repaired by rotating the VPN Gate relay, not by
 		// rotating the underlay: the relay is the part that churns, and a bare
 		// WARP re-connect would silently drop the exit the user chose.

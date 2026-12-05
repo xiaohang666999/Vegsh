@@ -20,7 +20,7 @@
     and mistake it for the full program.
 
 .PARAMETER Version
-    Version string embedded in the exe (default: 1.0.2611.01).
+    Version string embedded in the exe (default: 1.0.2612.01).
 .PARAMETER BuildStamp
     Build timestamp embedded in the exe (default: today's date).
 .PARAMETER OutDir
@@ -28,7 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.2611.01",
+    [string]$Version = "1.0.2612.01",
     [string]$BuildStamp = (Get-Date -Format "yyyyMMdd-HHmm"),
     [string]$OutDir = "dist"
 )
@@ -135,7 +135,7 @@ if (-not (Test-Path $SysoFile)) { throw "FATAL: rsrc did not produce $SysoFile" 
 # --- 5. build the exe ------------------------------------------------------
 Write-Host "[5/6] building vegsh.exe ($Version / $BuildStamp)..."
 if (-not (Test-Path (Split-Path $ExeOut -Parent))) { New-Item -ItemType Directory -Path (Split-Path $ExeOut -Parent) -Force | Out-Null }
-$ldflags = "-s -w -H windowsgui -X app.version=$Version -X app.windowsGUIBuild=1 -X app.buildStamp=$BuildStamp"
+$ldflags = "-s -w -H windowsgui -X vegsh/internal/app.version=$Version -X vegsh/internal/app.windowsGUIBuild=1 -X vegsh/internal/app.buildStamp=$BuildStamp"
 & go build -trimpath -ldflags $ldflags -o $ExeOut ./cmd/vegsh
 if ($LASTEXITCODE -ne 0) { throw "FATAL: go build failed (exit $LASTEXITCODE)." }
 Require-File $ExeOut "vegsh.exe" 1MB

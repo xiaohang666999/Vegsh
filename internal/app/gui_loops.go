@@ -300,10 +300,14 @@ func (u *natUI) statusLoop() {
 			if tunnelFails >= tunnelFailLimit && ownsHealth && u.m.set.AutoRepair && !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
 				tunnelFails = 0
 				openvpnSession := st.OpenVPNMode
+				protonSession := st.ProtonMode
 				u.sync(func() {
-					if openvpnSession {
+					switch {
+					case protonSession:
+						u.addLog("数据面无响应（Proton 出口失效）：正在更换 Proton 出口节点…", true)
+					case openvpnSession:
 						u.addLog("数据面无响应（VPN Gate 出口失效）：正在更换出口节点…", true)
-					} else {
+					default:
 						u.addLog("数据面无响应（端点已失效）：正在自动切换到备用端点…", true)
 					}
 				})
@@ -316,7 +320,11 @@ func (u *natUI) statusLoop() {
 						newState clientState
 						ok       bool
 					)
-					if st.OpenVPNMode {
+					if st.ProtonMode {
+						// Exit first, same policy as the OpenVPN branch: the
+						// Proton entry is the suspect, the underlay is not.
+						newState, ok = repairProtonOnce(u.ctx, st, logf)
+					} else if st.OpenVPNMode {
 						// Relay first: a VPN Gate node churns far faster than the
 						// WARP underlay, and rotating the underlay would silently
 						// drop the exit the user chose.

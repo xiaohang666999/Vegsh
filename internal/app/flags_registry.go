@@ -193,6 +193,10 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.psiphonExe, "psiphon-exe", "", "")
 	fs.BoolVar(&o.openvpnMode, "openvpn", false, "")
 	fs.StringVar(&o.openvpnRegion, "openvpn-region", "", "")
+	// V3 Proton exit: --proton enables it (wins over --openvpn/--psiphon);
+	// --proton-region pins the exit country.
+	fs.BoolVar(&o.protonMode, "proton", false, "")
+	fs.StringVar(&o.protonRegion, "proton-region", "", "")
 	// Skip the connect-time availability/speed gate (the settings page's
 	// "连接时验证节点可用性" switch): connect directly, even to a node that
 	// would be rejected for measuring too slow.

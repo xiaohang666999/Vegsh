@@ -71,7 +71,7 @@ byte-for-byte identical — only declarations were reordered and files renamed.
 go install github.com/akavel/rsrc@latest
 
 .\scripts\build.ps1
-# -> dist/VEGSH.1.0.2611.01.zip  (the complete program)
+# -> dist/VEGSH.1.0.2612.01.zip  (the complete program)
 ```
 
 ### Linux CI cross-compile — `scripts/build.sh`
@@ -79,7 +79,7 @@ go install github.com/akavel/rsrc@latest
 go install github.com/akavel/rsrc@latest
 chmod +x scripts/build.sh
 ./scripts/build.sh
-# -> dist/VEGSH.1.0.2611.01.zip
+# -> dist/VEGSH.1.0.2612.01.zip
 ```
 
 Both scripts:

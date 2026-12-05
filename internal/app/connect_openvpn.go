@@ -359,12 +359,16 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 个组合上均未通过验证: %w", tried, lastErr)
 }
 
-// warmupOpenVPN keeps triggering the chained openvpn outbound until it really
+// warmupOpenVPN keeps triggering the chained exit outbound (OpenVPN relay or
+// Proton WireGuard entry — kind names it in the stage logs) until it really
 // carries a request. mihomo's inbound gives up on a dial after 5s while the
 // outbound keeps its handshake alive for handshake-timeout seconds, so the
 // first requests through a fresh session are expected to fail; verifyTunnel
 // would otherwise see a dead-looking tunnel on a perfectly healthy relay.
-func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
+func warmupOpenVPN(ctx context.Context, mixedPort int, label, kind string) error {
+	if kind == "" {
+		kind = "OpenVPN 中继"
+	}
 	proxyURL := mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))
 	client := &http.Client{
 		Timeout: openvpnWarmupReqTimeout,
@@ -389,14 +393,14 @@ func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
-				stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手完成（第 %d 次探测，%ds）", label, attempts, int(time.Since(started).Seconds())))
+				stageMsg(fmt.Sprintf("[%s] %s握手完成（第 %d 次探测，%ds）", label, kind, attempts, int(time.Since(started).Seconds())))
 				return nil
 			}
 			err = fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		lastErr = err
 		if attempts%3 == 0 {
-			stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手中…（%ds）", label, int(time.Since(started).Seconds())))
+			stageMsg(fmt.Sprintf("[%s] %s握手中…（%ds）", label, kind, int(time.Since(started).Seconds())))
 		}
 		select {
 		case <-ctx.Done():
@@ -407,7 +411,7 @@ func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有请求完成")
 	}
-	return fmt.Errorf("OpenVPN 中继握手超时（%s 内未建链）: %w", openvpnWarmupWindow, lastErr)
+	return fmt.Errorf("%s握手超时（%s 内未建链）: %w", kind, openvpnWarmupWindow, lastErr)
 }
 
 // watchOpenVPNLogs follows mihomo's log stream and reports a terminal relay

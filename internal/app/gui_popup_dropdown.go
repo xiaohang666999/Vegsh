@@ -14,6 +14,9 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 	case "vpnregion":
 		ax, ay, aw, ah := u.openvpnRegionAnchor()
 		u.paintVPNRegionPopup(c, ax, ay, aw, ah)
+	case "protonregion":
+		ax, ay, aw, ah := u.protonRegionAnchor()
+		u.paintProtonRegionPopup(c, ax, ay, aw, ah)
 	case "family":
 		ax, ay, aw, ah := u.familyAnchor()
 		u.paintFamilyPopup(c, ax, ay, aw, ah)

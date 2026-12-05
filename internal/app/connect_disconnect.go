@@ -168,6 +168,11 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	state.OpenVPNMode = false
 	state.OpenVPNRegion = ""
 	state.OpenVPNNode = nil
+	// Same for the Proton exit: clearing it here keeps a later health repair
+	// or reconnect from resurrecting a server the user already disconnected.
+	state.ProtonMode = false
+	state.ProtonRegion = ""
+	state.ProtonNode = nil
 	_ = saveState(state)
 	fmt.Fprintln(os.Stderr, errPal.ok("disconnected"))
 	return nil

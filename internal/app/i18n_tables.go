@@ -481,6 +481,24 @@ var enStrings = map[string]string{
 	"已关闭：仍每秒检测 Google 连通性，不自动修复，失效需手动重连":       "Off: still checks Google connectivity every second, but leaves repairs to you",
 	"已开启数据面守护：持续探测并自动修复":                       "Data-plane guardian on: connectivity is checked and failures are auto-repaired",
 	"已关闭数据面守护：仍每秒检测 Google 连通性，但不自动修复，失效需手动重连": "Data-plane guardian off: Google is still checked every second; failures are not auto-repaired",
+
+	// V3 Proton exit: settings card, account row and the verification dialog.
+	"Proton VPN 出口":                       "Proton VPN exit",
+	"经 Proton 免费节点出站（仅 IPv4）":            "Exit through free Proton servers (IPv4 only)",
+	"仅 IPv6 下不可用：Proton 免费节点只有 IPv4":     "Unavailable on IPv6-only: free Proton servers are IPv4",
+	"链式协议（双层隧道）下不可叠加 Proton":           "Chained protocols (double tunnel) cannot stack Proton",
+	"当前核心不支持 Proton 链式出口":               "Current core does not support the chained Proton exit",
+	"Proton 账号":                           "Proton account",
+	"注册":                                 "Register",
+	"刷新账号":                               "Refresh account",
+	"Proton 账号注册失败: ":                    "Proton account registration failed: ",
+	"Proton 账号注册完成":                      "Proton account registration complete",
+	"Proton 人机验证 — 完成验证后将自动继续":          "Proton human verification — continues automatically once you finish",
+	"Proton 验证页: ":                       "Proton verify page: ",
+	"Proton：注册将直连访问 API（端点扫描不可用）":      "Proton: registering directly (endpoint scan unavailable)",
+	"未注册 · 点击注册免费账号":                    "Not registered · click to register a free account",
+	"证书待续签 · 点击刷新":                      "Certificate expiring · click to refresh",
+	"账号已注册 · 点击获取节点列表":                  "Registered · click to fetch the server list",
 }
 
 // trfKeys holds the parameterised strings. fmt verbs are part of the key, so
@@ -513,6 +531,7 @@ var enFormats = map[string]string{
 	"VPN Gate 节点获取失败：%s":                "VPN Gate fetch failed: %s",
 	"VPN Gate 节点刷新失败：%s（沿用缓存列表）":        "VPN Gate refresh failed: %s (using cached list)",
 	"%d 行日志已复制到剪贴板":                     "%d log lines copied to clipboard",
+	"账号已注册 · 免费节点 %d 个 · 点击刷新":          "Registered · %d free servers · click to refresh",
 }
 
 // tr translates a UI string. Chinese is the source language, so zh needs no
