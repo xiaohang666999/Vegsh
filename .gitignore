@@ -1,0 +1,7 @@
+dist/
+vendor/
+*.exe
+*.syso
+.cache/
+__pycache__/
+*.zip
