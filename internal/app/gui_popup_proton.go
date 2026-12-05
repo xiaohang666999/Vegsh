@@ -4,8 +4,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lxn/walk"
 )
@@ -162,23 +164,33 @@ func (u *natUI) paintProtonRegionDropdownSmall(c *walk.Canvas, x, y, w, h float6
 	u.addSpot("drop:protonregion", box, enabled)
 }
 
-// paintProtonRegionPopup is the Proton picker: the automatic row plus one row
-// per country; an expanded country adds its "automatic within this country"
-// row and one row per server, each showing that server's load. Nodes are
-// listed least-loaded first, exactly as the connect candidates are ordered.
+// paintProtonRegionPopup is the Proton picker: a header carrying the 刷新
+// button, then the automatic row plus one row per country; an expanded
+// country adds its "automatic within this country" row and one row per
+// server, each showing that server's load. Nodes are listed least-loaded
+// first, exactly as the connect candidates are ordered.
 func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = pickerRowH
-		pad  = 6.0
-		pw   = 300.0
+		rowH    = pickerRowH
+		pad     = 6.0
+		pw      = 360.0 // header title + one 刷新 button, wider than the bare row list
+		headerH = 36.0
 	)
+	store := loadProtonStore()
+	empty := len(store.Servers) == 0
 	rows := u.protonPopupRows()
 	items := len(rows)
 	visible := items
 	if visible > protonRegionPopupRows {
 		visible = protonRegionPopupRows
 	}
-	ph := pad*2 + float64(visible)*rowH
+	bodyRows := visible
+	if empty {
+		// The empty state keeps one note row under the header: the refresh
+		// button is the control that must stay reachable with no list.
+		bodyRows = 1
+	}
+	ph := pad*2 + headerH + float64(bodyRows)*rowH
 	px := ax + aw - pw
 	if px < 8 {
 		px = 8
@@ -195,6 +207,21 @@ func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	u.fillRound(c, th.card, box, panelRadius)
 	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
 
+	u.protonPickerHeader(c, px, py+pad, pw, headerH)
+	if empty {
+		note := tr("暂无 Proton 节点，点右上角刷新获取")
+		col := th.accent
+		switch {
+		case u.m.protonRefreshBusy:
+			note = tr("正在获取 Proton 节点…")
+			col = th.faint
+		case store.Account == nil:
+			note = tr("请先注册 Proton 账号，再刷新节点列表")
+		}
+		u.txt(c, px+16, py+pad+headerH+(rowH-20)/2, pw-32, 20, note, u.f.f9, col)
+		return
+	}
+
 	maxScroll := items - visible
 	if u.m.protonScroll > maxScroll {
 		u.m.protonScroll = maxScroll
@@ -204,8 +231,9 @@ func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	}
 	cur := u.m.set.ProtonRegion
 	pin := u.m.set.ProtonNode
-	ry := py + pad
+	top := py + pad + headerH
 	for i := u.m.protonScroll; i < u.m.protonScroll+visible && i < items; i++ {
+		ry := top + float64(i-u.m.protonScroll)*rowH
 		row := rows[i]
 		switch row.kind {
 		case protonRowAuto:
@@ -219,7 +247,32 @@ func (u *natUI) paintProtonRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		case protonRowNode:
 			u.protonNodePopupRow(c, px, ry, pw, rowH, row.node, pin != "" && pin == row.node.key())
 		}
-		ry += rowH
+	}
+}
+
+// protonPickerHeader 是 Proton 出口弹窗的标题行：固定的「出口地区」标签加一枚
+// 常驻「刷新」按钮(protonrefresh)——节点池的 6 小时新鲜期只有这里能手动打破。
+// busy 时按钮变「刷新中…」并注销热区，与 VPN Gate 的处理一致。
+func (u *natUI) protonPickerHeader(c *walk.Canvas, x, y, w, h float64) {
+	const (
+		bw  = 76.0
+		bh  = 26.0
+		gap = 8.0
+	)
+	u.txt(c, x+16, y+(h-20)/2, w-32-bw-gap-8, 20, tr("出口地区"), u.f.f10b, th.text)
+	refreshR := u.r(x+w-16-bw, y+(h-bh)/2, bw, bh)
+	label := tr("刷新")
+	col := th.accent
+	bg := th.accentSoft
+	if u.m.protonRefreshBusy {
+		label = tr("刷新中…")
+		col = th.faint
+		bg = th.chip
+	}
+	u.fillRound(c, bg, refreshR, ctrlRadius)
+	u.textC(c, label, u.f.f9, col, refreshR)
+	if !u.m.protonRefreshBusy {
+		u.addSpot("protonrefresh", refreshR, true)
 	}
 }
 
@@ -329,6 +382,74 @@ func (u *natUI) protonRegisterAsync() {
 				u.addLog(tr("Proton 账号注册失败: ")+err.Error(), true)
 			} else {
 				u.addLog(tr("Proton 账号注册完成"), false)
+			}
+			u.invalidate()
+		})
+	}()
+}
+
+// refreshProtonServers re-pulls the Proton free-tier pool from the popup's
+// 刷新 button — the manual override for the freshness window protonEnsure
+// otherwise honours. It rides the same route ladder as registration (live
+// session → throwaway WARP tunnel → direct) and hands an HV challenge to the
+// in-app dialog exactly like ensure does, so a stale pool can be renewed
+// without re-registering the account.
+func (u *natUI) refreshProtonServers() {
+	if u.m.protonRefreshBusy {
+		u.addLog(tr("Proton 节点列表正在刷新中…"), false)
+		u.invalidate()
+		return
+	}
+	store := loadProtonStore()
+	if store.Account == nil {
+		u.addLog(tr("请先注册 Proton 账号，再刷新节点列表"), true)
+		u.invalidate()
+		return
+	}
+	acc := store.Account
+	u.m.protonRefreshBusy = true
+	u.invalidate()
+	ctx, cancel := context.WithCancel(u.ctx)
+	go func() {
+		defer cancel()
+		protonHVPrompt = u.showProtonVerifyDialog
+		defer func() { protonHVPrompt = nil }()
+		logf := func(s string) {
+			u.sync(func() { u.addLog(s, false) })
+		}
+		results, run, scanErr := runCachedScan(ctx, defaultConnectOptions(protoAWG, false, false))
+		if scanErr != nil {
+			results, run = nil, protoRun{}
+		}
+		route := openProtonRoute(ctx, results, run, logf)
+		defer route.close()
+		servers, err := route.api.fetchFreeServers(ctx, acc)
+		var hv *protonHVError
+		if errors.As(err, &hv) {
+			if solved, perr := promptProtonHV(ctx, hv.Challenge, route.proxyAddr, logf); perr == nil {
+				route.api.setHV(solved.Token, solved.Type)
+				servers, err = route.api.fetchFreeServers(ctx, acc)
+			} else {
+				err = perr
+			}
+		}
+		u.sync(func() {
+			u.m.protonRefreshBusy = false
+			switch {
+			case err != nil:
+				u.addLog(trf("Proton 节点刷新失败：%v", err), true)
+			default:
+				st := loadProtonStore()
+				st.Servers = servers
+				st.UpdatedAt = time.Now().Unix()
+				if serr := saveProtonStore(st); serr != nil {
+					u.addLog(trf("Proton 节点刷新失败：%v", serr), true)
+				} else {
+					// The route desc tells the user whether the list came
+					// back over the tunnel or straight through — the same
+					// reassurance the registration log gives.
+					u.addLog(trf("Proton 节点刷新成功：%d 个节点（%s）", len(servers), route.desc), false)
+				}
 			}
 			u.invalidate()
 		})

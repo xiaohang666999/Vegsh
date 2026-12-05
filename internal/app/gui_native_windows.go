@@ -532,6 +532,10 @@ func (u *natUI) action(id string) {
 		u.invalidate()
 	case id == "vpnrefresh":
 		u.refreshVPNGatePool(true)
+	case id == "protonrefresh":
+		// The popup stays open while the pool re-fetches: the header button
+		// flips to 刷新中… and the rows repaint when the list lands.
+		u.refreshProtonServers()
 	case id == "vpnprobe":
 		u.runVPNProbe()
 	case id == "suburl":

@@ -171,7 +171,8 @@ func (u *natUI) dropSpotOpen(id string) bool {
 			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:") ||
 			id == "vpnrefresh" || id == "vpnprobe"
 	case "protonregion":
-		return id == "drop:protonregion" || strings.HasPrefix(id, "pickprotonregion:") ||
+		return id == "drop:protonregion" || id == "protonrefresh" ||
+			strings.HasPrefix(id, "pickprotonregion:") ||
 			strings.HasPrefix(id, "protoncountry:") || strings.HasPrefix(id, "pickprotonnode:")
 	case "proto":
 		return id == "drop:proto" || strings.HasPrefix(id, "proto:")

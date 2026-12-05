@@ -59,6 +59,9 @@ type natModel struct {
 	vpnScroll    int // vpnregion popup scroll (rows)
 	regionScroll int // Psiphon region popup scroll (rows)
 	protonScroll int // Proton region popup scroll (rows)
+	// protonRefreshBusy gates the Proton popup header's 刷新 button while the
+	// pool re-fetch is in flight — the vpnPoolBusy counterpart for V3.
+	protonRefreshBusy bool
 	// protonExpanded is the country whose Proton node list is open in the
 	// region popup — the VPN Gate picker's vpnExpanded for the V3 exit.
 	protonExpanded string
